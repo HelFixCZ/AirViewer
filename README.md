@@ -41,8 +41,10 @@ Zařízení samo čeká na klienta ~90 s, pak se vrátí do AP. Když airView u�
 (ve webu „Wireless Mode: Spectrum Analyzer“), AirViewer se připojí rovnou bez nového přepínání.
 
 Za běhu: server airView na zařízení má hlídače nečinnosti – když klient chvíli nic nepošle,
-server skončí a zařízení se vrátí do AP. AirViewer se proto ptá stejně jako originální klient
-(na odpověď čeká 2 s, pak se zeptá znovu). Když zařízení neodpoví 12 s, naváže nové spojení,
+server skončí a zařízení se vrátí do AP. AirViewer se proto ptá stejně jako originální klient:
+interval dotazů se přizpůsobí tempu snímků (začíná na 100 ms, ustálí se zhruba na dvou
+dotazech na snímek) a na odpověď čeká 2 s, pak se zeptá znovu. Rocket M5 občas na spojení
+přestane odpovídat (snímky přitom dál vznikají) – po 6 s ticha AirViewer naváže nové spojení,
 a pokud už airView neběží, zapne ho znovu přes web (nejvýš 3× po sobě bez nových dat).
 
 ### Rozšířené nastavení
@@ -64,7 +66,8 @@ Příkazová řádka (volitelné): `AirViewer.exe --host 10.10.6.200 --user ubnt
 Základ převzat z [AnyWi/py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer) (BSD),
 chování dotazování podle originálního klienta `airview.jar` z firmwaru (třída
 `TCPConnection_v2`): `GET FRAME` vždy s číslem snímku (první dotaz `-9223372036854775808`,
-pak číslo snímku + 1, pak číslo posledního přijatého snímku), čekání na odpověď max. 2 s,
+pak číslo snímku + 1, pak číslo posledního přijatého snímku; když nic nového není, zařízení
+odpoví `FRAME: <č>,` bez hodnot), adaptivní interval dotazů, čekání na odpověď max. 2 s,
 změna rozsahu `STOP SCAN` → `REQUEST RANGE` → `START SCAN`. Server (`spectralserver`, spouští
 ho `/sbin/airview`) po skončení kvůli nečinnosti provede soft restart a vrátí zařízení do AP;
 `airview.cgi start=1` ho spustí jen tehdy, když neběží.

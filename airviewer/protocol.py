@@ -20,7 +20,8 @@ Komunikace se zařízením Ubiquiti airMAX (airOS 5.x / 6.x) v režimu airView.
     TCPConnection_v2) – AirViewer ho napodobuje:
       * GET FRAME nese číslo: první dotaz Long.MIN_VALUE, pak číslo snímku + 1, pak číslo
         posledního přijatého snímku; snímek se stejným číslem je duplicita,
-      * dotaz zhruba každých 100 ms (adaptivně), na odpověď čeká max. 2 s, pak se ptá znovu,
+      * dotazy v pevném rytmu, interval adaptivně od 100 ms (viz PollPacer), na odpověď čeká
+        max. 2 s, pak se ptá znovu; „FRAME: <číslo>,“ bez hodnot = nic nového,
       * změna rozsahu: STOP SCAN, REQUEST RANGE, START SCAN.
     Server (spectralserver, spouští ho /sbin/airview) má hlídače nečinnosti: když klient
     přestane posílat požadavky / odpojí se, skončí, zařízení provede soft restart a vrátí se
@@ -117,6 +118,15 @@ def parse_frame(val: str):
     except ValueError:
         return None
     return nr, vals
+
+
+def frame_number(val: str) -> int | None:
+    """Číslo snímku z odpovědi FRAME – i z prázdné „FRAME: 18,“ (nic nového)."""
+    head = val.split(",", 1)[0].strip()
+    try:
+        return int(head)
+    except ValueError:
+        return None
 
 
 def parse_range(val: str):
@@ -506,7 +516,7 @@ class LiveConfig:
     # čeká 2 s a pak se zeptá znovu – server airView nesmí vidět dlouhé ticho, jinak to
     # vyhodnotí jako nečinnost, skončí a zařízení se vrátí do AP.
     reply_timeout: float = 2.0
-    stall_timeout: float = 12.0   # tak dlouho bez jediné odpovědi → nové spojení
+    stall_timeout: float = 6.0    # tak dlouho bez jediné odpovědi → nové spojení
     first_stall_timeout: float = 45.0   # totéž před prvním snímkem (nové spojení = sken od začátku)
     max_restarts: int = 3         # kolikrát po sobě (bez nových dat) airView automaticky obnovit
 
@@ -870,18 +880,21 @@ class LiveSource(Source):
         """Dotazování na snímky po vzoru originálního klienta (airview.jar, TCPConnection_v2):
 
         * posílá „GET FRAME: <číslo>“ – na začátku Long.MIN_VALUE, po první odpovědi číslo
-          snímku + 1, pak číslo posledního nového snímku (nikdy prázdný argument),
+          snímku + 1, pak číslo posledního nového snímku (nikdy prázdný argument); když nový
+          snímek ještě není, zařízení odpoví „FRAME: <číslo>,“ bez hodnot,
+        * dotazy v pevném rytmu s adaptivním intervalem (PollPacer) – zhruba jeden na snímek,
         * na odpověď čeká jen `reply_timeout` (2 s) a pak se zeptá znovu – server tak nikdy
           nevidí dlouhé ticho (to vyhodnotí jako nečinnost, skončí a zařízení se vrátí do AP),
-        * snímek se stejným číslem je duplicita (server ho může průběžně doplňovat),
+        * zařízení občas přestane na spojení odpovídat (snímky přitom dál vznikají) – po
+          `stall_timeout` s se naváže nové spojení,
         * opožděné odpovědi na dřívější dotazy se hned dočtou.
         """
         cfg = self.cfg
         nodata = self.devcfg.get("nodata", NODATA)
         last_nr = None
-        new_frames = placeholders = dups = unanswered = lost_total = restarts = 0
+        new_frames = placeholders = not_ready = unanswered = lost_total = restarts = stalls = 0
         seq = FIRST_FRAME_SEQ
-        period = 1.0                         # odhad doby mezi novými snímky (s)
+        pacer = PollPacer()
         t_new = t_reply = t_status = time.monotonic()
         self.sink.status("Čekám na první snímek…")
         while not self.halted:
@@ -889,6 +902,7 @@ class LiveSource(Source):
             if pending:
                 ls = self._change_range(ls, *pending)
                 seq = FIRST_FRAME_SEQ        # jako čerstvě připojený originální klient
+                pacer = PollPacer()          # jiný rozsah = jiné tempo snímků
                 last_nr = None
                 new_frames = placeholders = unanswered = 0
                 t_new = t_reply = time.monotonic()
@@ -908,6 +922,7 @@ class LiveSource(Source):
                     if silent < (cfg.stall_timeout if new_frames else cfg.first_stall_timeout):
                         self.sink.status(f"Zařízení neodpovídá {silent:.0f} s – ptám se znovu…")
                         continue
+                    stalls += 1
                     raise AirViewError(f"Zařízení neodpovědělo na {unanswered} dotazů po sobě ({silent:.0f} s).")
             except (OSError, AirViewError) as exc:
                 if self.halted:
@@ -926,17 +941,25 @@ class LiveSource(Source):
             if unanswered:
                 self.sink.log(f"Zařízení znovu odpovídá (po {unanswered} nezodpovězených dotazech)")
                 unanswered = 0
-            got_new = False
             while line is not None:              # odpověď + další, které už dorazily
                 t_reply = now = time.monotonic()
                 key, val = split_reply(line)
-                if key == "FRAME" and (parsed := parse_frame(val)):
-                    nr, vals = parsed
+                nr = frame_number(val) if key == "FRAME" else None
+                if nr is not None:
                     if seq == FIRST_FRAME_SEQ:
                         seq = nr + 1
                     elif nr >= seq or seq - nr > 100:
                         seq = nr
-                    if np.all(vals <= nodata):
+                    parsed = parse_frame(val)
+                    vals = parsed[1] if parsed else None
+                    if vals is None:                                  # „FRAME: n,“ – nic nového
+                        not_ready += 1
+                        pacer.not_ready()
+                    elif last_nr is not None and last_nr - 100 <= nr <= last_nr:
+                        not_ready += 1                                # stejný/starší snímek
+                        pacer.not_ready()
+                    elif np.all(vals <= nodata):
+                        pacer.not_ready()
                         placeholders += 1
                         if placeholders in (1, 20) or placeholders % 100 == 0:
                             self.sink.log(f"Snímek {nr} zatím bez dat (samé {nodata:g}), čekám… ({placeholders}×)")
@@ -944,23 +967,24 @@ class LiveSource(Source):
                             t_status = now
                             self.sink.status(f"Čekám na první snímek – zařízení prochází pásmo… "
                                              f"{now - self._scan_started:.0f} s")
-                    elif nr == last_nr:
-                        dups += 1
                     else:
-                        if new_frames:
-                            period = 0.7 * period + 0.3 * min(now - t_new, 10.0)
+                        old_interval = pacer.interval
+                        pacer.new_frame(now)
+                        if self.dbg and abs(pacer.interval - old_interval) >= 0.0005:
+                            self.dbg.write("PACE", f"interval dotazů {old_interval * 1000:.0f} → "
+                                                   f"{pacer.interval * 1000:.0f} ms")
                         new_frames += 1
                         restarts = 0
-                        got_new = True
                         if new_frames <= 5 or new_frames % 100 == 0:
                             empty = int(np.count_nonzero(vals <= nodata))
                             self.sink.log(
                                 f"Snímek {nr}: {vals.size} hodnot, {vals[vals > nodata].min():g} až "
                                 f"{vals.max():g} dBm, {empty} bez dat, +{now - t_new:.1f} s")
                             if new_frames % 100 == 0 and self.dbg:
-                                self.dbg.write("STAT", f"{new_frames} nových snímků, {dups} duplicit, "
-                                                       f"{lost_total} nezodpovězených dotazů, "
-                                                       f"interval ~{period:.2f} s")
+                                self.dbg.write("STAT", f"{new_frames} nových snímků, {not_ready} odpovědí "
+                                                       f"„nic nového“, {lost_total} nezodpovězených dotazů, "
+                                                       f"{stalls}× nové spojení, interval dotazů "
+                                                       f"{pacer.interval * 1000:.0f} ms")
                         if new_frames == 1:
                             self.sink.status("Skenuji…")
                         t_new = now
@@ -969,11 +993,62 @@ class LiveSource(Source):
                 elif key == "SCAN RANGE" and parse_range(val):
                     self.sink.range(*parse_range(val))
                 line = self._poll(ls, 0)
-            # po novém snímku hned znovu, jinak úměrně tempu zařízení (originál: 100 ms a víc)
-            wait = 0.05 if got_new else min(0.5, max(0.1, period / 4))
-            elapsed = time.monotonic() - t0
-            if elapsed < wait:
-                self._halt.wait(wait - elapsed)
+            # pevný rytmus jako java.util.Timer.scheduleAtFixedRate (bez dohánění zpoždění)
+            delay = t0 + pacer.interval - time.monotonic()
+            if delay > 0:
+                self._halt.wait(delay)
+
+
+class PollPacer:
+    """Interval dotazů GET FRAME – stejný algoritmus jako originální klient
+    (TCPConnection_v2.processFrameMessage + java.util.Timer.scheduleAtFixedRate).
+
+    Začíná na 100 ms. Když na jeden nový snímek připadne víc než jedna odpověď „nic nového“,
+    interval se prodlouží (+30/+50 ms, nebo rovnou na dobu mezi snímky). Když 2 s nepřišla
+    žádná zbytečná odpověď, zkracuje se o 40 (u 100 ms o 10) ms. Ustálí se tak zhruba na
+    jednom dotazu na snímek."""
+    REQUESTED = 0.100
+    MINIMUM = 0.020
+    MAXIMUM = 2.0          # pojistka (originál horní mez nemá)
+
+    def __init__(self):
+        now = time.monotonic()
+        self.interval = self.REQUESTED
+        self.dups = 0
+        self.t_frame: float | None = None
+        self.last_increase = self.last_decrease = now
+        self.last_was_increase = False
+
+    def not_ready(self) -> None:
+        self.dups += 1
+
+    def new_frame(self, now: float) -> None:
+        if self.t_frame is not None:
+            gap = now - self.t_frame
+            old = self.interval
+            if self.dups > 1:
+                if gap < old:
+                    new = old + 0.030
+                elif gap - old > 0.050:
+                    new = old + 0.050
+                else:
+                    new = gap
+                new = min(max(new, self.MINIMUM), self.MAXIMUM)
+                if abs(new - old) > 1e-6:
+                    self.interval = new
+                    self.last_was_increase = True
+                    self.last_increase = now
+            else:
+                if (not self.last_was_increase and self.dups == 0 and gap <= old
+                        and now - self.last_increase >= 2.0 and now - self.last_decrease >= 2.0):
+                    new = old - 0.010 if old - 0.040 < self.REQUESTED else old - 0.040
+                    new = max(new, self.MINIMUM)
+                    if abs(new - old) > 1e-6:
+                        self.interval = new
+                        self.last_decrease = now
+                self.last_was_increase = False
+        self.dups = 0
+        self.t_frame = now
 
 
 class SpectrumSimulator:

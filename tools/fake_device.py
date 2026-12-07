@@ -12,12 +12,17 @@ Napodobení chyb skutečného zařízení (viz /sbin/airview a spectralserver z 
   --hang-empty N  po N dotazech „GET FRAME: “ bez čísla přestane na spojení odpovídat
   --lose-every N  na každý N-tý GET FRAME neodpoví (ztracený požadavek)
   --hang-after N  po N dotazech GET FRAME přestane na spojení odpovídat (jen první spojení)
+  --hang-prob P   každý GET FRAME s pravděpodobností P spojení zasekne (jako Rocket M5)
+
+Jako skutečné zařízení: snímky vznikají průběžně (globální číslování), a když klient
+v „GET FRAME: <n>“ pošle číslo aktuálního snímku, odpoví „FRAME: <n>,“ bez hodnot.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import random
 import secrets
 import socketserver
 import sys
@@ -38,6 +43,7 @@ AV_CLIENTS: set = set()
 LAST_REQ = 0.0
 TEARDOWN_UNTIL = 0.0
 HUNG_ONCE: list = []
+FRAME_BASE = 0
 ARGS = None
 
 LOGIN_PAGE = """<html><body><form action="/login.cgi" method="post" enctype="multipart/form-data">
@@ -209,6 +215,10 @@ class AirViewHandler(socketserver.StreamRequestHandler):
                     print(f"[av] GET FRAME #{n_get} – connection hangs (--hang-after)", flush=True)
                     hung = True
                     continue
+                if ARGS.hang_prob and frame is not None and random.random() < ARGS.hang_prob:
+                    print(f"[av] GET FRAME #{n_get} – connection hangs (--hang-prob)", flush=True)
+                    hung = True
+                    continue
                 if ARGS.lose_every and n_get % ARGS.lose_every == 0:
                     print(f"[av] GET FRAME #{n_get} lost (no reply)", flush=True)
                     continue
@@ -222,9 +232,15 @@ class AirViewHandler(socketserver.StreamRequestHandler):
                         if frame is None and now - started < stall:
                             time.sleep(stall - (now - started))                  # zablokuje odpověď
                             now = time.time()
-                        if frame is None or now - last_t >= 1.0 / ARGS.fps:
-                            frame, last_t, nr = sim.next(), now, nr + 1
-                        reply = "FRAME: " + ",".join([str(nr)] + [str(int(v)) for v in frame])
+                        if frame is None:
+                            last_t = now                       # čas prvního snímku s daty
+                        cur = FRAME_BASE + 1 + int((now - last_t) * ARGS.fps)
+                        if frame is None or cur != nr:
+                            frame, nr = sim.next(), cur        # snímky běží i bez dotazů
+                        if val == str(nr):
+                            reply = f"FRAME: {nr},"            # klient už snímek má
+                        else:
+                            reply = "FRAME: " + ",".join([str(nr)] + [str(int(v)) for v in frame])
             else:
                 reply = "ERROR: unknown command"
             if key != "GET FRAME":
@@ -288,6 +304,8 @@ def main():
                     help="po tolika „GET FRAME: “ bez čísla spojení přestane odpovídat (0 = nikdy)")
     ap.add_argument("--hang-after", type=int, default=0,
                     help="po tolika GET FRAME první spojení přestane odpovídat (0 = nikdy)")
+    ap.add_argument("--hang-prob", type=float, default=0.0,
+                    help="pravděpodobnost, že GET FRAME spojení zasekne (0 = nikdy)")
     ap.add_argument("--lose-every", type=int, default=0,
                     help="na každý N-tý GET FRAME neodpoví (0 = vždy odpoví)")
     ARGS = ap.parse_args()
