@@ -1,0 +1,11 @@
+# prostředí a build
+.venv/
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+
+# záznamy a logy z testování
+*.dat
+*.log
