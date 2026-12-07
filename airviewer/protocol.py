@@ -10,10 +10,21 @@ Komunikace se zařízením Ubiquiti airMAX (airOS 5.x / 6.x) v režimu airView.
                                ,1,dbm,<popis>,1,<hodnota bez dat>,<min MHz>,<max MHz>
       REQUEST RANGE: <od_Hz>,<do_Hz>\\n   -> SCAN RANGE: <od_Hz>,<do_Hz>
       START SCAN: \\n                     -> RESULT: 0
-      GET FRAME: \\n                      -> FRAME: <číslo>,<dBm>,<dBm>,...
+      STOP SCAN: \\n                      -> RESULT: 0
+      GET FRAME: <číslo>\\n               -> FRAME: <číslo>,<dBm>,<dBm>,...
 
     Hned po START SCAN zařízení vrací snímek 0 se samými -150 (ještě nemá data)
     a první skutečný snímek může trvat i desítky sekund (ladí rádio přes celé pásmo).
+
+    Chování originálního klienta (airview.jar z firmwaru, com.ubnt.device.remote.tcp.
+    TCPConnection_v2) – AirViewer ho napodobuje:
+      * GET FRAME nese číslo: první dotaz Long.MIN_VALUE, pak číslo snímku + 1, pak číslo
+        posledního přijatého snímku; snímek se stejným číslem je duplicita,
+      * dotaz zhruba každých 100 ms (adaptivně), na odpověď čeká max. 2 s, pak se ptá znovu,
+      * změna rozsahu: STOP SCAN, REQUEST RANGE, START SCAN.
+    Server (spectralserver, spouští ho /sbin/airview) má hlídače nečinnosti: když klient
+    přestane posílat požadavky / odpojí se, skončí, zařízení provede soft restart a vrátí se
+    do původního režimu (AP/stanice). airview.cgi start=1 ho spustí jen, když neběží.
 
 Formát nahrávky (kompatibilní s py-ubnt-airviewer):  <unix_ts>\\x01<řádek>\\n
 """
@@ -42,10 +53,6 @@ class AirViewError(Exception):
     """Chyba se srozumitelnou zprávou pro uživatele."""
 
 
-class _Interrupt(Exception):
-    """Čekání na odpověď přerušené požadavkem na změnu rozsahu."""
-
-
 # --------------------------------------------------------------------------- #
 #  Frekvenční rozsahy
 # --------------------------------------------------------------------------- #
@@ -70,6 +77,7 @@ BAND_RANGES = {
 }
 
 NODATA = -150.0
+FIRST_FRAME_SEQ = -(2 ** 63)      # první „GET FRAME: <n>“ originálního klienta (Java Long.MIN_VALUE)
 
 
 def guess_band(info: dict) -> str:
@@ -293,23 +301,34 @@ class LineSocket:
         self.buf = b""
 
     def send(self, line: str) -> None:
+        self.sock.settimeout(10.0)      # poll_line(0) mohl nechat socket neblokující
         self.sock.sendall(line.encode("ascii"))
 
     def readline(self, timeout: float, on_wait=None) -> str:
         """Přečte řádek. `on_wait(sekund)` se volá zhruba každé 2 s čekání."""
         start = time.monotonic()
         deadline = start + timeout
-        while b"\n" not in self.buf:
+        while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AirViewError(f"Zařízení neodpovědělo do {timeout:.0f} s.")
-            self.sock.settimeout(min(remaining, 2.0))
+            line = self.poll_line(min(remaining, 2.0))
+            if line is not None:
+                return line
+            if on_wait:
+                on_wait(time.monotonic() - start)
+
+    def poll_line(self, timeout: float) -> str | None:
+        """Řádek, pokud dorazí do `timeout` s, jinak None (rozpracovaný řádek zůstane v bufferu).
+        timeout=0 jen vybere, co už leží v bufferu/socketu."""
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.buf:
+            remaining = max(0.0, deadline - time.monotonic())
+            self.sock.settimeout(remaining if remaining > 0 else 0.0)
             try:
                 chunk = self.sock.recv(65536)
-            except socket.timeout:
-                if on_wait:
-                    on_wait(time.monotonic() - start)
-                continue
+            except (socket.timeout, BlockingIOError):
+                return None
             if not chunk:
                 raise AirViewError("Zařízení ukončilo spojení.")
             self.buf += chunk
@@ -483,8 +502,13 @@ class LiveConfig:
     skip_login: bool = False
     record_path: str = ""
     debug_path: str = ""          # ladicí log (soubor); prázdné = vypnuto
-    first_frame_timeout: float = 120.0   # první snímek po START SCAN může trvat dlouho
-    frame_timeout: float = 60.0
+    # Jako originální Java klient (airview.jar, TCPConnection_v2): na odpověď na GET FRAME
+    # čeká 2 s a pak se zeptá znovu – server airView nesmí vidět dlouhé ticho, jinak to
+    # vyhodnotí jako nečinnost, skončí a zařízení se vrátí do AP.
+    reply_timeout: float = 2.0
+    stall_timeout: float = 12.0   # tak dlouho bez jediné odpovědi → nové spojení
+    first_stall_timeout: float = 45.0   # totéž před prvním snímkem (nové spojení = sken od začátku)
+    max_restarts: int = 3         # kolikrát po sobě (bez nových dat) airView automaticky obnovit
 
 
 class LiveSource(Source):
@@ -537,7 +561,7 @@ class LiveSource(Source):
                 self._halt.wait(2.0)
             else:
                 self.sink.device(self._describe(self._info))
-            ls = self._handshake_with_retry()
+            ls = self._handshake_with_retry(restart=None if cfg.skip_login else self._kick_airview)
         self._frame_loop(ls)
 
     def on_stop(self) -> None:
@@ -600,6 +624,10 @@ class LiveSource(Source):
             if self.dbg:
                 self.dbg.write("TCP", f"čtení selhalo: {exc}")
             raise
+        self._log_rx(line)
+        return line
+
+    def _log_rx(self, line: str) -> None:
         if self.rec:
             self.rec.write(line)
         if self.dbg:
@@ -609,7 +637,6 @@ class LiveSource(Source):
         elif self._raw_logged < 2:
             self._raw_logged += 1
             self._ui.log(f"< {_short(line, 160)}")
-        return line
 
     def _connect(self, timeout: float) -> socket.socket:
         cfg = self.cfg
@@ -672,21 +699,47 @@ class LiveSource(Source):
         self.sink.log("airView už na zařízení běžel – připojeno rovnou, bez nového přepínání rádia")
         return ls
 
-    def _web_diag(self) -> str:
+    def _web_alive(self) -> bool:
         cfg = self.cfg
         port = cfg.web_port or (80 if cfg.scheme == "http" else 443)
         try:
             socket.create_connection((cfg.host, port), timeout=2).close()
-            return f"Diagnostika: web zařízení (port {port}) odpovídá – čeká se jen na airView server"
+            alive = True
+            msg = f"Diagnostika: web zařízení (port {port}) odpovídá – čeká se jen na airView server"
         except OSError:
-            return (f"Diagnostika: web zařízení (port {port}) NEODPOVÍDÁ – zařízení je dočasně "
-                    f"celé nedostupné (přepíná rádio)")
+            alive = False
+            msg = (f"Diagnostika: web zařízení (port {port}) NEODPOVÍDÁ – zařízení je dočasně "
+                   f"celé nedostupné (přepíná rádio)")
+        self.sink.log(msg)
+        return alive
 
-    def _handshake_with_retry(self) -> LineSocket:
+    def _kick_airview(self) -> None:
+        """Znovu airview.cgi start=1 (s novým přihlášením – staré mohlo vypršet).
+
+        Bezpečné opakovat: zařízení airView spustí jen tehdy, když neběží (/sbin/airview
+        status). Dokud se po skončení ještě vrací do AP (teardown + soft restart), požadavek
+        ignoruje – proto se během čekání posílá opakovaně."""
+        self.sink.log("airView server nepřijímá spojení – posílám znovu airview.cgi start=1")
+        try:
+            session = self._login()
+            session.start_airview()
+        except AirViewError as exc:
+            if "heslo" in str(exc):
+                raise
+            self.sink.log(f"Opětovné zapnutí airView se nepovedlo: {exc}")
+        except (urllib.error.URLError, OSError) as exc:
+            self.sink.log(f"Opětovné zapnutí airView se nepovedlo: {getattr(exc, 'reason', exc)}")
+
+    def _handshake_with_retry(self, timeout: float | None = None, restart=None) -> LineSocket:
+        """Připojení + CONNECT/REQUEST RANGE/START SCAN, opakovaně až do `timeout` s.
+
+        `restart()` se zavolá, když airView port spojení odmítá a web zařízení odpovídá
+        (airView neběží) – nejdřív po 10 s, pak nejvýš jednou za 20 s."""
         cfg = self.cfg
         t_start = time.monotonic()
-        deadline = t_start + cfg.start_timeout
+        deadline = t_start + (cfg.start_timeout if timeout is None else timeout)
         last_diag = t_start
+        last_restart = t_start - 10.0
         self.sink.status(f"Připojuji se k airView serveru {cfg.host}:{cfg.airview_port} …")
         while True:
             if self.halted:
@@ -708,20 +761,24 @@ class LiveSource(Source):
                         self._ls = None
                 now = time.monotonic()
                 self.sink.log(f"airView zatím neodpovídá ({now - t_start:.0f} s): {exc}")
-                if now - last_diag >= 12:
+                refused = isinstance(exc, ConnectionRefusedError)
+                if (restart and refused and now - last_restart >= 20.0) or now - last_diag >= 12:
                     last_diag = now
-                    self.sink.log(self._web_diag())
+                    if self._web_alive() and restart and refused and now - last_restart >= 20.0:
+                        last_restart = now
+                        restart()
+                        now = time.monotonic()
                 if now > deadline:
                     raise AirViewError(
                         f"airView server {cfg.host}:{cfg.airview_port} neodpovídá ani po "
-                        f"{cfg.start_timeout:.0f} s.\n{exc}\n\n"
+                        f"{now - t_start:.0f} s.\n{exc}\n\n"
                         "Zařízení bývá při přepínání rádia chvíli úplně nedostupné. Pokud je ve webu "
                         "zařízení „Wireless Mode: Spectrum Analyzer“, zkus Soubor → Připojit znovu (F5) – "
                         "AirViewer se připojí rovnou. Případně prodluž „Čekat na start airView“ "
                         "v rozšířeném nastavení."
                     ) from exc
                 self.sink.status(f"Čekám, až zařízení spustí airView… {now - t_start:.0f} / "
-                                 f"{cfg.start_timeout:.0f} s")
+                                 f"{deadline - t_start:.0f} s")
                 self._halt.wait(1.0)
 
     def _handshake(self, ls: LineSocket) -> None:
@@ -758,10 +815,18 @@ class LiveSource(Source):
         self._start_scan(ls)
         self._scan_started = time.monotonic()
 
+    def _stop_scan(self, ls: LineSocket, timeout: float) -> None:
+        """STOP SCAN před změnou rozsahu – stejně jako originální klient (setDesiredSpan)."""
+        self._send(ls, "STOP SCAN: ")
+        key, val, line = self._reply(ls, timeout)
+        if key != "RESULT" or val not in ("", "0"):
+            self.sink.log(f"STOP SCAN: neočekávaná odpověď {_short(line)}")
+
     def _change_range(self, ls: LineSocket, lo: float, hi: float) -> LineSocket:
         self.sink.status(f"Měním rozsah na {lo:g}–{hi:g} MHz…")
         try:
             # zařízení může ještě dokončovat průchod pásmem → delší limit
+            self._stop_scan(ls, timeout=45.0)
             rng = self._set_range(ls, lo, hi, timeout=45.0)
             if rng is None:
                 self.sink.status(f"Zařízení rozsah {lo:g}–{hi:g} MHz odmítlo")
@@ -779,99 +844,133 @@ class LiveSource(Source):
             return self._reconnect()
 
     def _reconnect(self) -> LineSocket:
+        """Nové spojení po výpadku – hned, dokud airView server ještě běží (bez klienta brzy
+        skončí a zařízení se vrátí do AP). Když už port odmítá a web odpovídá, zapne se airView
+        znovu přes airview.cgi (opakovaně – během návratu do AP ho zařízení ignoruje)."""
         with self._lock:
             if self._ls:
                 self._ls.close()
                 self._ls = None
-        try:
-            return self._handshake_with_retry()
-        except AirViewError:
-            if self.cfg.skip_login or self.halted:
-                raise
-        # zařízení po odpojení airView ukončilo – zapnout znovu přes web
-        self.sink.log("airView server neodpovídá – zapínám airView znovu přes web")
-        session = self._login()
-        session.start_airview()
-        self._halt.wait(2.0)
-        return self._handshake_with_retry()
+        restart = None if self.cfg.skip_login else self._kick_airview
+        return self._handshake_with_retry(timeout=max(self.cfg.start_timeout, 150.0), restart=restart)
 
-    def _on_wait(self, elapsed: float, have_data: bool) -> None:
-        if self.halted:
-            raise AirViewError("Přerušeno.")
-        with self._lock:
-            if self._pending_range:
-                raise _Interrupt()
-        if have_data:
-            self.sink.status(f"Čekám na další snímek ze zařízení… {elapsed:.0f} s")
-        else:
-            total = time.monotonic() - self._scan_started
-            self.sink.status(f"Čekám na první snímek – zařízení prochází pásmo… {total:.0f} s")
+    def _poll(self, ls: LineSocket, timeout: float) -> str | None:
+        """Jako _recv, ale po `timeout` s bez celé odpovědi vrátí None."""
+        try:
+            line = ls.poll_line(timeout)
+        except (OSError, AirViewError) as exc:
+            if self.dbg:
+                self.dbg.write("TCP", f"čtení selhalo: {exc}")
+            raise
+        if line is not None:
+            self._log_rx(line)
+        return line
 
     def _frame_loop(self, ls: LineSocket) -> None:
+        """Dotazování na snímky po vzoru originálního klienta (airview.jar, TCPConnection_v2):
+
+        * posílá „GET FRAME: <číslo>“ – na začátku Long.MIN_VALUE, po první odpovědi číslo
+          snímku + 1, pak číslo posledního nového snímku (nikdy prázdný argument),
+        * na odpověď čeká jen `reply_timeout` (2 s) a pak se zeptá znovu – server tak nikdy
+          nevidí dlouhé ticho (to vyhodnotí jako nečinnost, skončí a zařízení se vrátí do AP),
+        * snímek se stejným číslem je duplicita (server ho může průběžně doplňovat),
+        * opožděné odpovědi na dřívější dotazy se hned dočtou.
+        """
+        cfg = self.cfg
         nodata = self.devcfg.get("nodata", NODATA)
-        last_nr = last_vals = None
-        new_frames = placeholders = dups = 0
-        reconnects = 0
-        t_new = time.monotonic()
+        last_nr = None
+        new_frames = placeholders = dups = unanswered = lost_total = restarts = 0
+        seq = FIRST_FRAME_SEQ
+        period = 1.0                         # odhad doby mezi novými snímky (s)
+        t_new = t_reply = t_status = time.monotonic()
         self.sink.status("Čekám na první snímek…")
         while not self.halted:
             pending = self._take_pending_range()
             if pending:
                 ls = self._change_range(ls, *pending)
-                last_nr = last_vals = None
-                new_frames = placeholders = dups = 0
-                t_new = time.monotonic()
+                seq = FIRST_FRAME_SEQ        # jako čerstvě připojený originální klient
+                last_nr = None
+                new_frames = placeholders = unanswered = 0
+                t_new = t_reply = time.monotonic()
                 continue
 
-            have_data = new_frames > 0
-            timeout = self.cfg.frame_timeout if have_data else self.cfg.first_frame_timeout
             t0 = time.monotonic()
             try:
-                self._send(ls, "GET FRAME: ")
-                line = self._recv(ls, timeout, lambda el: self._on_wait(el, have_data))
-            except _Interrupt:
-                continue        # změna rozsahu – starou odpověď přeskočí _reply()
+                self._send(ls, f"GET FRAME: {seq}")
+                line = self._poll(ls, cfg.reply_timeout)
+                if line is None:
+                    unanswered += 1
+                    lost_total += 1
+                    silent = time.monotonic() - t_reply
+                    if self.dbg:
+                        self.dbg.write("TCP", f"bez odpovědi do {cfg.reply_timeout:g} s ({unanswered}× po sobě, "
+                                              f"ticho {silent:.1f} s) – ptám se znovu")
+                    if silent < (cfg.stall_timeout if new_frames else cfg.first_stall_timeout):
+                        self.sink.status(f"Zařízení neodpovídá {silent:.0f} s – ptám se znovu…")
+                        continue
+                    raise AirViewError(f"Zařízení neodpovědělo na {unanswered} dotazů po sobě ({silent:.0f} s).")
             except (OSError, AirViewError) as exc:
                 if self.halted:
                     return
-                limit = 2 if have_data else 1
-                if reconnects >= limit:
-                    hint = "" if have_data else (
-                        "\n\nZkus menší frekvenční rozsah – celé pásmo může zařízení procházet velmi dlouho.")
-                    raise AirViewError(f"Zařízení přestalo posílat data.\n{exc}{hint}") from exc
-                reconnects += 1
-                self.sink.log(f"{exc} – zkouším se připojit znovu ({reconnects}/{limit})")
+                if restarts >= cfg.max_restarts:
+                    raise AirViewError(f"Zařízení přestalo posílat data.\n{exc}") from exc
+                restarts += 1
+                self.sink.log(f"{exc} – navazuji nové spojení ({restarts}/{cfg.max_restarts})")
                 ls = self._reconnect()
-                last_nr = last_vals = None
+                seq = FIRST_FRAME_SEQ
+                last_nr = None
+                unanswered = 0
+                t_reply = time.monotonic()
                 continue
 
-            key, val = split_reply(line)
-            wait = 0.25
-            if key == "FRAME" and (parsed := parse_frame(val)):
-                nr, vals = parsed
-                if np.all(vals <= nodata):
-                    placeholders += 1
-                    if placeholders in (1, 20) or placeholders % 100 == 0:
-                        self.sink.log(f"Snímek {nr} zatím bez dat (samé {nodata:g}), čekám… ({placeholders}×)")
-                elif nr == last_nr and last_vals is not None and np.array_equal(vals, last_vals):
-                    dups += 1
-                else:
-                    now = time.monotonic()
-                    new_frames += 1
-                    reconnects = 0
-                    if new_frames <= 5 or new_frames % 100 == 0:
-                        empty = int(np.count_nonzero(vals <= nodata))
-                        self.sink.log(
-                            f"Snímek {nr}: {vals.size} hodnot, {vals[vals > nodata].min():g} až "
-                            f"{vals.max():g} dBm, {empty} bez dat, +{now - t_new:.1f} s")
-                    if new_frames == 1:
-                        self.sink.status("Skenuji…")
-                    t_new = now
-                    last_nr, last_vals = nr, vals
-                    self.sink.frame(time.time(), nr, vals)
-                    wait = 0.05
-            elif key == "SCAN RANGE" and parse_range(val):
-                self.sink.range(*parse_range(val))
+            if unanswered:
+                self.sink.log(f"Zařízení znovu odpovídá (po {unanswered} nezodpovězených dotazech)")
+                unanswered = 0
+            got_new = False
+            while line is not None:              # odpověď + další, které už dorazily
+                t_reply = now = time.monotonic()
+                key, val = split_reply(line)
+                if key == "FRAME" and (parsed := parse_frame(val)):
+                    nr, vals = parsed
+                    if seq == FIRST_FRAME_SEQ:
+                        seq = nr + 1
+                    elif nr >= seq or seq - nr > 100:
+                        seq = nr
+                    if np.all(vals <= nodata):
+                        placeholders += 1
+                        if placeholders in (1, 20) or placeholders % 100 == 0:
+                            self.sink.log(f"Snímek {nr} zatím bez dat (samé {nodata:g}), čekám… ({placeholders}×)")
+                        if new_frames == 0 and now - t_status >= 1.0:
+                            t_status = now
+                            self.sink.status(f"Čekám na první snímek – zařízení prochází pásmo… "
+                                             f"{now - self._scan_started:.0f} s")
+                    elif nr == last_nr:
+                        dups += 1
+                    else:
+                        if new_frames:
+                            period = 0.7 * period + 0.3 * min(now - t_new, 10.0)
+                        new_frames += 1
+                        restarts = 0
+                        got_new = True
+                        if new_frames <= 5 or new_frames % 100 == 0:
+                            empty = int(np.count_nonzero(vals <= nodata))
+                            self.sink.log(
+                                f"Snímek {nr}: {vals.size} hodnot, {vals[vals > nodata].min():g} až "
+                                f"{vals.max():g} dBm, {empty} bez dat, +{now - t_new:.1f} s")
+                            if new_frames % 100 == 0 and self.dbg:
+                                self.dbg.write("STAT", f"{new_frames} nových snímků, {dups} duplicit, "
+                                                       f"{lost_total} nezodpovězených dotazů, "
+                                                       f"interval ~{period:.2f} s")
+                        if new_frames == 1:
+                            self.sink.status("Skenuji…")
+                        t_new = now
+                        last_nr = nr
+                        self.sink.frame(time.time(), nr, vals)
+                elif key == "SCAN RANGE" and parse_range(val):
+                    self.sink.range(*parse_range(val))
+                line = self._poll(ls, 0)
+            # po novém snímku hned znovu, jinak úměrně tempu zařízení (originál: 100 ms a víc)
+            wait = 0.05 if got_new else min(0.5, max(0.1, period / 4))
             elapsed = time.monotonic() - t0
             if elapsed < wait:
                 self._halt.wait(wait - elapsed)

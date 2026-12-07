@@ -9,3 +9,6 @@ __pycache__/
 # záznamy a logy z testování
 *.dat
 *.log
+
+# soubory stažené ze zařízení (firmware Ubiquiti – necommitovat)
+stuff/

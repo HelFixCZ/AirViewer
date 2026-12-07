@@ -40,6 +40,11 @@ AirViewer čeká až 90 s (nastavitelné) a do logu píše, jestli zařízení o
 Zařízení samo čeká na klienta ~90 s, pak se vrátí do AP. Když airView už běží
 (ve webu „Wireless Mode: Spectrum Analyzer“), AirViewer se připojí rovnou bez nového přepínání.
 
+Za běhu: server airView na zařízení má hlídače nečinnosti – když klient chvíli nic nepošle,
+server skončí a zařízení se vrátí do AP. AirViewer se proto ptá stejně jako originální klient
+(na odpověď čeká 2 s, pak se zeptá znovu). Když zařízení neodpoví 12 s, naváže nové spojení,
+a pokud už airView neběží, zapne ho znovu přes web (nejvýš 3× po sobě bez nových dat).
+
 ### Rozšířené nastavení
 - **Webové rozhraní** – HTTPS/HTTP a port (lze zadat i do adresy, např. `https://10.0.0.1:8443`).
 - **Port airView** – výchozí 18888.
@@ -54,9 +59,15 @@ Příkazová řádka (volitelné): `AirViewer.exe --host 10.10.6.200 --user ubnt
 1. `POST /login.cgi` (username, password) → session cookie `AIROS_*`
 2. `POST /airview.cgi` `start=1` → rádio přejde do režimu airView
 3. TCP `18888`, textové řádky: `CONNECT: ` · `REQUEST RANGE: <Hz>,<Hz>` → `SCAN RANGE: …` ·
-   `START SCAN: ` · `GET FRAME: ` → `FRAME: <č>,<dBm>,<dBm>,…`
+   `START SCAN: ` / `STOP SCAN: ` → `RESULT: 0` · `GET FRAME: <č>` → `FRAME: <č>,<dBm>,<dBm>,…`
 
-Převzato z [AnyWi/py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer) (BSD).
+Základ převzat z [AnyWi/py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer) (BSD),
+chování dotazování podle originálního klienta `airview.jar` z firmwaru (třída
+`TCPConnection_v2`): `GET FRAME` vždy s číslem snímku (první dotaz `-9223372036854775808`,
+pak číslo snímku + 1, pak číslo posledního přijatého snímku), čekání na odpověď max. 2 s,
+změna rozsahu `STOP SCAN` → `REQUEST RANGE` → `START SCAN`. Server (`spectralserver`, spouští
+ho `/sbin/airview`) po skončení kvůli nečinnosti provede soft restart a vrátí zařízení do AP;
+`airview.cgi start=1` ho spustí jen tehdy, když neběží.
 airOS 8 (zařízení AC) má airView přímo ve webu a tento protokol nepoužívá.
 
 ## Sestavení

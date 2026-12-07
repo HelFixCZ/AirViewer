@@ -5,6 +5,13 @@ Simulátor zařízení airMAX pro testování AirVieweru bez hardwaru.
 
 Web: GET/POST /login.cgi (ubnt/ubnt), /status.cgi, POST /airview.cgi start=1
 TCP: airView server se spustí až 3 s po /airview.cgi (jako skutečné zařízení).
+
+Napodobení chyb skutečného zařízení (viz /sbin/airview a spectralserver z firmwaru):
+  --idle-exit S   hlídač nečinnosti: bez požadavku S s → server skončí (zařízení „zpět do AP“)
+  --teardown T    po skončení T s trvá návrat do AP – airview.cgi start=1 se mezitím ignoruje
+  --hang-empty N  po N dotazech „GET FRAME: “ bez čísla přestane na spojení odpovídat
+  --lose-every N  na každý N-tý GET FRAME neodpoví (ztracený požadavek)
+  --hang-after N  po N dotazech GET FRAME přestane na spojení odpovídat (jen první spojení)
 """
 from __future__ import annotations
 
@@ -26,6 +33,11 @@ USER, PASSWORD = "ubnt", "ubnt"
 SESSIONS: set[str] = set()
 AV_LOCK = threading.Lock()
 AV_SERVER: socketserver.ThreadingTCPServer | None = None
+AV_STARTING = False
+AV_CLIENTS: set = set()
+LAST_REQ = 0.0
+TEARDOWN_UNTIL = 0.0
+HUNG_ONCE: list = []
 ARGS = None
 
 LOGIN_PAGE = """<html><body><form action="/login.cgi" method="post" enctype="multipart/form-data">
@@ -100,8 +112,16 @@ class Web(BaseHTTPRequestHandler):
             if self._sid() not in SESSIONS:
                 self._redirect("/login.cgi")
                 return
-            print("[web] airView start requested", flush=True)
-            threading.Timer(ARGS.start_delay, start_airview_server).start()
+            global AV_STARTING
+            with AV_LOCK:
+                busy = AV_SERVER is not None or AV_STARTING or time.time() < TEARDOWN_UNTIL
+                if not busy:
+                    AV_STARTING = True
+            if busy:
+                print("[web] airView start requested – already running / shutting down, ignored", flush=True)
+            else:
+                print("[web] airView start requested", flush=True)
+                threading.Timer(ARGS.start_delay, start_airview_server).start()
             self._send(200, "<html>airView started</html>")
         else:
             self._send(404, "not found")
@@ -129,13 +149,31 @@ def configuration_line() -> str:
 class AirViewHandler(socketserver.StreamRequestHandler):
     def handle(self):
         print("[av] client connected", self.client_address, flush=True)
+        with AV_LOCK:
+            AV_CLIENTS.add(self.request)
+        try:
+            self._loop()
+        except OSError:
+            pass
+        finally:
+            with AV_LOCK:
+                AV_CLIENTS.discard(self.request)
+        print("[av] client disconnected", flush=True)
+
+    def _loop(self):
+        global LAST_REQ
         lo, hi = MIN_HZ, MAX_HZ
         sim = None
         nr, last_t, frame, started, stall = 0, 0.0, None, 0.0, 0.0
+        n_get = n_empty = 0
+        hung = False
         for raw in self.rfile:
+            if hung:
+                continue                        # zaseknuté vlákno serveru: nic nezpracuje
             line = raw.decode("ascii", "replace").strip()
             key, _, val = line.partition(":")
             key, val = key.strip().upper(), val.strip()
+            LAST_REQ = time.time()
             if key == "CONNECT":
                 reply = configuration_line()
             elif key == "REQUEST RANGE":
@@ -146,6 +184,9 @@ class AirViewHandler(socketserver.StreamRequestHandler):
                 else:
                     lo, hi = a, b
                     reply = f"SCAN RANGE: {int(lo)},{int(hi)}"
+            elif key == "STOP SCAN":
+                sim = None
+                reply = "RESULT: 0"
             elif key == "START SCAN":
                 bins = int((hi - lo) / RES)
                 sim = SpectrumSimulator(lo / 1e6, hi / 1e6, bins)
@@ -154,6 +195,23 @@ class AirViewHandler(socketserver.StreamRequestHandler):
                 stall = ARGS.stall * (hi - lo) / (MAX_HZ - MIN_HZ)
                 reply = "RESULT: 0"
             elif key == "GET FRAME":
+                n_get += 1
+                if n_get <= 3 or n_get % 50 == 0:
+                    print(f"[av] GET FRAME #{n_get} arg={val!r}", flush=True)
+                if not val:
+                    n_empty += 1
+                    if ARGS.hang_empty and n_empty >= ARGS.hang_empty:
+                        print(f"[av] GET FRAME without number #{n_empty} – connection hangs", flush=True)
+                        hung = True
+                        continue
+                if ARGS.hang_after and n_get >= ARGS.hang_after and not HUNG_ONCE:
+                    HUNG_ONCE.append(1)
+                    print(f"[av] GET FRAME #{n_get} – connection hangs (--hang-after)", flush=True)
+                    hung = True
+                    continue
+                if ARGS.lose_every and n_get % ARGS.lose_every == 0:
+                    print(f"[av] GET FRAME #{n_get} lost (no reply)", flush=True)
+                    continue
                 if sim is None:
                     reply = "ERROR: scan not started"
                 else:
@@ -172,19 +230,44 @@ class AirViewHandler(socketserver.StreamRequestHandler):
             if key != "GET FRAME":
                 print(f"[av] {line!r} -> {reply[:60]!r}", flush=True)
             self.wfile.write((reply + "\n").encode("ascii"))
-        print("[av] client disconnected", flush=True)
 
 
 def start_airview_server():
-    global AV_SERVER
+    global AV_SERVER, AV_STARTING, LAST_REQ
     with AV_LOCK:
+        AV_STARTING = False
         if AV_SERVER:
             return
         socketserver.ThreadingTCPServer.allow_reuse_address = True
         AV_SERVER = socketserver.ThreadingTCPServer(("127.0.0.1", ARGS.airview_port), AirViewHandler)
         AV_SERVER.daemon_threads = True
+        LAST_REQ = time.time()
         threading.Thread(target=AV_SERVER.serve_forever, daemon=True).start()
         print(f"[av] listening on {ARGS.airview_port}", flush=True)
+
+
+def watchdog():
+    """Hlídač nečinnosti jako spectralserver: bez požadavků → konec, „zpět do AP“."""
+    global AV_SERVER, TEARDOWN_UNTIL
+    while True:
+        time.sleep(0.25)
+        with AV_LOCK:
+            srv = AV_SERVER
+            idle = time.time() - LAST_REQ
+            if srv is None or not ARGS.idle_exit or idle < ARGS.idle_exit:
+                continue
+            AV_SERVER = None
+            TEARDOWN_UNTIL = time.time() + ARGS.teardown
+            clients = list(AV_CLIENTS)
+        print(f"[av] idle for {idle:.0f} s – exiting, back to AP (teardown {ARGS.teardown:g} s)", flush=True)
+        srv.shutdown()
+        srv.server_close()
+        for c in clients:
+            try:
+                c.shutdown(2)
+                c.close()
+            except OSError:
+                pass
 
 
 def main():
@@ -197,7 +280,18 @@ def main():
                     help="za kolik s po /airview.cgi začne airView server přijímat spojení")
     ap.add_argument("--stall", type=float, default=20.0,
                     help="kolik s trvá první snímek pro celé pásmo (užší rozsah úměrně méně)")
+    ap.add_argument("--idle-exit", type=float, default=0.0,
+                    help="bez požadavku tolik s → airView server skončí (0 = nikdy)")
+    ap.add_argument("--teardown", type=float, default=5.0,
+                    help="po skončení tolik s trvá návrat do AP (airview.cgi se ignoruje)")
+    ap.add_argument("--hang-empty", type=int, default=0,
+                    help="po tolika „GET FRAME: “ bez čísla spojení přestane odpovídat (0 = nikdy)")
+    ap.add_argument("--hang-after", type=int, default=0,
+                    help="po tolika GET FRAME první spojení přestane odpovídat (0 = nikdy)")
+    ap.add_argument("--lose-every", type=int, default=0,
+                    help="na každý N-tý GET FRAME neodpoví (0 = vždy odpoví)")
     ARGS = ap.parse_args()
+    threading.Thread(target=watchdog, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", ARGS.http_port), Web)
     print(f"[web] listening on {ARGS.http_port}", flush=True)
     srv.serve_forever()
