@@ -30,4 +30,8 @@ $exArgs += @("--hidden-import", "PySide6.QtOpenGL", "--hidden-import", "PySide6.
     @exArgs run.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller selhal" }
 
+# Licence přibalených knihoven patří k EXE (Qt/PySide6 jsou pod LGPL-3.0)
+.\.venv\Scripts\python.exe tools\collect_licenses.py dist\THIRD-PARTY-LICENSES.txt
+if ($LASTEXITCODE -ne 0) { throw "Licence se nesestavily" }
+
 Get-Item "dist\$Name.exe" | Select-Object FullName, @{n="MB"; e={[math]::Round($_.Length / 1MB, 1)}}

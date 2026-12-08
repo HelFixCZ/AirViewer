@@ -211,6 +211,7 @@ run.py                  entry point
 build.ps1               EXE build (PyInstaller)
 tools/fake_device.py    device simulator for testing
 tools/make_icon.py      generates the application icon
+tools/collect_licenses.py  collects third-party licenses for the release
 ```
 
 ## Credits and disclaimer
@@ -220,3 +221,11 @@ tools/make_icon.py      generates the application icon
 - This project is not affiliated with or endorsed by Ubiquiti Inc. Ubiquiti, airMAX, airOS and
   airView are trademarks of Ubiquiti Inc.
 - This repository contains no files from Ubiquiti firmware and not the original `airview.jar`.
+
+## License
+
+AirViewer is released under the [MIT License](LICENSE).
+
+`AirViewer.exe` bundles Python, Qt for Python (PySide6, LGPL-3.0), pyqtgraph and NumPy under
+their own licenses – see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The full texts are
+in `THIRD-PARTY-LICENSES.txt`, published together with each release.
