@@ -1,209 +1,222 @@
 # AirViewer
 
-Spektrální analyzátor pro zařízení **Ubiquiti airMAX M** (airOS 5.x / 6.x) – náhrada
-původního Java klienta **airView**. Jeden soubor `AirViewer.exe` pro Windows, bez Javy:
-zadáš IP adresu a přihlašovací údaje a grafy se rozběhnou.
+Spectrum analyzer for **Ubiquiti airMAX M** devices (airOS 5.x / 6.x) – a replacement for
+Ubiquiti's original Java **airView** client. A single `AirViewer.exe` for Windows, no Java
+required: enter the IP address and credentials and the charts start running.
 
-> **English:** AirViewer is a standalone Windows replacement for Ubiquiti's Java-only airView
-> spectrum analyzer client for airMAX M devices (airOS 5.x/6.x). It logs in to the device,
-> starts airView and shows waterfall, waveform and real-time views. The UI is in Czech;
-> the protocol notes below may be useful on their own.
+> **Note:** the user interface is in Czech. UI labels below are given in Czech with an English
+> translation. The protocol notes may be useful on their own.
 
-![AirViewer – Waterfall, Waveform a Real-time View](docs/screenshot.png)
+![AirViewer – Waterfall, Waveform and Real-time View](docs/screenshot.png)
 
-## Funkce
+## Features
 
-- **Waterfall View** – výkon v čase (nahoře nejnovější).
-- **Waveform View** – histogram: jak často se která úroveň signálu na dané frekvenci objevila.
-- **Real-time View** – aktuální hodnota, průměr a maximum, průměr po 20MHz kanálech.
-- **Frekvenční rozsah od – do** už při připojení i za běhu; předvolby pásem posílá samo zařízení.
-- Mapa kanálů – při najetí myší ukáže frekvenci, kanál a hodnoty.
-- Automatické obnovení spojení, a když se zařízení mezitím vrátí do AP, i opětovné zapnutí airView.
-- Nahrávání a přehrávání záznamů (formát kompatibilní s
-  [py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer)), demo režim bez zařízení.
-- Ladicí log celé komunikace se zařízením (bez hesla).
+- **Waterfall View** – power over time (newest at the top).
+- **Waveform View** – histogram: how often each signal level appeared at a given frequency.
+- **Real-time View** – current value, average and maximum, plus averages per 20 MHz channel.
+- **Frequency range from – to**, both when connecting and while running; band presets are
+  provided by the device itself.
+- Channel map – hovering shows frequency, channel and values.
+- Automatic reconnection, and if the device has meanwhile fallen back to AP mode, airView is
+  started again.
+- Recording and playback (format compatible with
+  [py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer)), demo mode without a device.
+- Debug log of all communication with the device (password excluded).
 
-## Podporovaná zařízení
+## Supported devices
 
-airMAX **M** s airOS 5.x / 6.x a funkcí airView: Rocket M, NanoStation M, PowerBeam M,
-Bullet M, NanoBridge M a další. Vyzkoušeno na **Rocket M5, firmware XM.v6.3.11**.
+airMAX **M** with airOS 5.x / 6.x and the airView feature: Rocket M, NanoStation M,
+PowerBeam M, Bullet M, NanoBridge M and others. Tested on **Rocket M5, firmware XM.v6.3.11**.
 
-Zařízení airMAX **AC** (airOS 8) mají analyzátor přímo ve webovém rozhraní a tento
-protokol nepoužívají.
+airMAX **AC** devices (airOS 8) have the analyzer built into the web interface and do not
+use this protocol.
 
-## Spuštění
+## Getting started
 
-1. Stáhni `AirViewer.exe` ze stránky [Releases](../../releases), nebo si ho
-   [sestav](#sestavení-ze-zdrojáků). Windows 10/11, 64 bit.
-   EXE není podepsané, takže ho Windows SmartScreen může při prvním spuštění zablokovat
-   (*Další informace → Přesto spustit*).
-2. Zadej IP adresu zařízení, uživatele a heslo a klikni na **Připojit**.
-3. Aplikace se přihlásí do webu zařízení, zapne airView a začne kreslit.
+1. Download `AirViewer.exe` from the [Releases](../../releases) page, or
+   [build it yourself](#building-from-source). Windows 10/11, 64-bit.
+   The EXE is not signed, so Windows SmartScreen may block it on first launch
+   (*More info → Run anyway*).
+2. Enter the device IP address, user name and password and click **Připojit** (Connect).
+3. The app logs in to the device web interface, starts airView and begins drawing.
 
-> **Pozor:** během skenování zařízení **přeruší veškerý bezdrátový provoz** (stejně jako
-> originální airView). Připojuj se po kabelu nebo z LAN strany, ne přes rádio, které skenuješ.
-> Po odpojení klienta se zařízení samo vrátí do původního režimu.
+> **Warning:** while scanning, the device **interrupts all wireless traffic** (just like the
+> original airView). Connect via cable or from the LAN side, not over the radio you are scanning.
+> Once the client disconnects, the device returns to its original mode on its own.
 
-*Zapamatovat heslo* ukládá heslo **nešifrovaně** do registru Windows
-(`HKCU\Software\AirViewer`).
+*Zapamatovat heslo* (Remember password) stores the password **unencrypted** in the Windows
+registry (`HKCU\Software\AirViewer`).
 
-### Ovládání
+### Controls
 
-| Akce | |
+| Action | |
 |---|---|
-| Kolečko myši | zoom frekvence (všechny grafy najednou) |
-| Tažení | posun |
-| Dvojklik, `Ctrl+0` | celý rozsah |
-| Klik na položku legendy | skrýt / zobrazit křivku |
-| `Ctrl+N` / `F5` / `Ctrl+D` | připojit / připojit znovu / odpojit |
-| `Ctrl+R` | vymazat nasbíraná data |
-| `Ctrl+S` | uložit obrázek (PNG) |
-| `Ctrl+O` | přehrát záznam |
-| `Ctrl+L` | log komunikace |
+| Mouse wheel | frequency zoom (all charts at once) |
+| Drag | pan |
+| Double-click, `Ctrl+0` | full range |
+| Click a legend item | hide / show the trace |
+| `Ctrl+N` / `F5` / `Ctrl+D` | connect / reconnect / disconnect |
+| `Ctrl+R` | clear collected data |
+| `Ctrl+S` | save image (PNG) |
+| `Ctrl+O` | play back a recording |
+| `Ctrl+L` | communication log |
 
-Jednotlivé grafy jde skrýt v menu *Zobrazení*.
+Individual charts can be hidden in the *Zobrazení* (View) menu.
 
-### Frekvenční rozsah
+### Frequency range
 
-- V přihlašovacím dialogu: *Celý rozsah zařízení*, předvolba, nebo vlastní **Od / Do** v MHz.
-- Za běhu v horní liště: **Rozsah od … do …** → *Použít* (nebo Enter). Tlačítko
-  **Předvolby** nabízí pásma, která pošle zařízení (U-NII-1/2/2e/3, 100MHz úseky…).
-- Celé pásmo (u Rocketu M5 4920–6100 MHz, 3776 bodů po 312,5 kHz) zařízení projde zhruba
-  za 1 s; první snímek po spuštění může trvat déle. Užší rozsah = rychlejší obnovování.
+- In the login dialog: *Celý rozsah zařízení* (full device range), a preset, or a custom
+  **Od / Do** (From / To) in MHz.
+- While running, in the top bar: **Rozsah od … do …** (Range from … to …) → *Použít* (Apply),
+  or press Enter. The **Předvolby** (Presets) button offers the bands sent by the device
+  (U-NII-1/2/2e/3, 100 MHz segments…).
+- The device sweeps the full band (on a Rocket M5: 4920–6100 MHz, 3776 points at 312.5 kHz)
+  in roughly 1 s; the first frame after starting may take longer. A narrower range means
+  faster updates.
 
-### Rozšířené nastavení
+### Advanced settings
 
-- **Webové rozhraní** – HTTPS/HTTP a port (lze zadat i přímo do adresy, např. `https://10.0.0.1:8443`).
-  Funguje i se starým TLS, které airOS 5/6 používá.
-- **Port airView** – výchozí 18888.
-- **Čekat na start airView** – výchozí 90 s (po zapnutí airView bývá zařízení chvíli nedostupné).
-- **airView už na zařízení běží – nepřihlašovat se přes web** – jen připojení k běžícímu
-  airView serveru.
-- **Nahrávat data do složky** – uloží záznam `.dat`; přehraješ ho přes *Soubor → Přehrát záznam*.
-- **Ukládat ladicí log** – viz níže (výchozí zapnuto).
+- **Web interface** – HTTPS/HTTP and port (can also be entered directly in the address, e.g.
+  `https://10.0.0.1:8443`). Works with the legacy TLS used by airOS 5/6.
+- **airView port** – default 18888.
+- **Wait for airView to start** – default 90 s (the device is often unreachable for a while
+  after airView is switched on).
+- **airView is already running on the device – don't log in via web** – only connects to an
+  already running airView server.
+- **Record data to folder** – saves a `.dat` recording; play it back via
+  *Soubor → Přehrát záznam* (File → Play recording).
+- **Save debug log** – see below (enabled by default).
 
-### Příkazová řádka
+### Command line
 
 ```text
-AirViewer.exe [--host IP] [--user ubnt] [--password HESLO] [--range 5150-5875]
+AirViewer.exe [--host IP] [--user ubnt] [--password PASSWORD] [--range 5150-5875]
               [--scheme auto|https|http] [--web-port N] [--airview-port 18888]
-              [--record SLOŽKA] [--no-debug-log]
+              [--record FOLDER] [--no-debug-log]
 AirViewer.exe --demo
-AirViewer.exe --replay záznam.dat [--speed 10]
+AirViewer.exe --replay recording.dat [--speed 10]
 ```
 
-Bez parametrů se otevře přihlašovací dialog. Heslo zadané na příkazové řádce je vidět
-v seznamu procesů – raději ho zadávej v dialogu.
+Without parameters, the login dialog opens. A password given on the command line is visible
+in the process list – prefer entering it in the dialog.
 
-### Ladicí log
+### Debug log
 
-Každé připojení se ukládá do `Dokumenty\AirViewer\logs\airviewer-<IP>-<datum>.log`
-(*Soubor → Otevřít složku s ladicími logy*). Obsahuje s časem v ms HTTP kroky (bez hesla),
-TCP spojení a každý příkaz a odpověď zařízení včetně celých snímků. Opakovaný stejný snímek
-se zapíše zkráceně, nad 200 MB už jen souhrnně. Řádky `PACE` a `STAT` ukazují interval
-dotazů a průběžnou statistiku. Před sdílením logu počítej s tím, že obsahuje IP a MAC adresu
-zařízení.
+Each connection is logged to `Documents\AirViewer\logs\airviewer-<IP>-<date>.log`
+(*Soubor → Otevřít složku s ladicími logy* / File → Open debug log folder). With
+millisecond timestamps it contains the HTTP steps (password excluded), TCP connections and every
+command and device response, including full frames. A repeated identical frame is logged in
+abbreviated form; above 200 MB only summaries are written. `PACE` and `STAT` lines show the
+polling interval and running statistics. Before sharing a log, keep in mind that it contains
+the device's IP and MAC address.
 
-## Řešení potíží
+## Troubleshooting
 
-- **Po připojení dlouho „Čekám, až zařízení spustí airView…“** – zařízení po zapnutí airView
-  přepíná rádio a bývá i desítky sekund úplně nedostupné. AirViewer čeká až 90 s a do logu
-  píše, jestli zařízení odpovídá aspoň přes web.
-- **„airView server neodpovídá“** – pokud web zařízení ukazuje *Wireless Mode: Spectrum
-  Analyzer*, stiskni `F5`; AirViewer se připojí rovnou bez dalšího přepínání rádia.
-- **Občasný krátký výpadek (~7 s) a pak data pokračují** – Rocket M5 občas přestane na spojení
-  odpovídat, přestože snímky dál vznikají. AirViewer po 6 s ticha naváže nové spojení.
-- **Zařízení se vrátilo do AP** – server airView na zařízení se ukončí, když klient delší dobu
-  nic nepošle. AirViewer ho v takovém případě zapne znovu (nejvýš 3× po sobě bez nových dat).
+- **Stuck on "Čekám, až zařízení spustí airView…" (Waiting for the device to start airView…)
+  after connecting** – after airView is switched on, the device reconfigures the radio and can be
+  completely unreachable for tens of seconds. AirViewer waits up to 90 s and logs whether the
+  device at least responds via the web interface.
+- **"airView server neodpovídá" (airView server not responding)** – if the device web interface
+  shows *Wireless Mode: Spectrum Analyzer*, press `F5`; AirViewer connects directly without
+  switching the radio again.
+- **Occasional short dropout (~7 s), then data continues** – the Rocket M5 sometimes stops
+  responding on the connection even though frames keep being produced. AirViewer opens a new
+  connection after 6 s of silence.
+- **The device returned to AP mode** – the airView server on the device exits when the client
+  sends nothing for a longer time. In that case AirViewer starts it again (at most 3 times in a
+  row without new data).
 
-## Jak to funguje
+## How it works
 
-Komunikace probíhá ve dvou krocích, vše je v [`airviewer/protocol.py`](airviewer/protocol.py).
+Communication happens in two steps, all of it in [`airviewer/protocol.py`](airviewer/protocol.py).
 
-**1. Web zařízení (HTTP/HTTPS)**
+**1. Device web interface (HTTP/HTTPS)**
 
 1. `GET /login.cgi` → session cookie, `POST /login.cgi` (`username`, `password`, `uri`).
-2. `GET /status.cgi` → model, firmware, MAC (jen pro informaci).
-3. `POST /airview.cgi` `start=1` → zařízení spustí `/sbin/airview web_start` a přepne rádio
-   do režimu spektrální analýzy. Pokud airView už běží (nebo se právě vypíná), nic neudělá.
+2. `GET /status.cgi` → model, firmware, MAC (informational only).
+3. `POST /airview.cgi` `start=1` → the device runs `/sbin/airview web_start` and switches the
+   radio to spectrum analysis mode. If airView is already running (or currently shutting down),
+   it does nothing.
 
-**2. airView server (TCP 18888, textové řádky ukončené `\n`)**
+**2. airView server (TCP 18888, text lines terminated by `\n`)**
 
-| Klient | Zařízení |
+| Client | Device |
 |---|---|
-| `CONNECT: ` | `CONFIGURATION: 2,<firmware>,<datum>,…,<pásma od\|do\|název~…>,<rozlišení Hz>,<kanál\|Hz\|šířka~…>,,1,dbm,…,1,-150,<min MHz>,<max MHz>` |
-| `REQUEST RANGE: <od Hz>,<do Hz>` | `SCAN RANGE: <od Hz>,<do Hz>` (případně opravený rozsah) |
+| `CONNECT: ` | `CONFIGURATION: 2,<firmware>,<date>,…,<bands from\|to\|name~…>,<resolution Hz>,<channel\|Hz\|width~…>,,1,dbm,…,1,-150,<min MHz>,<max MHz>` |
+| `REQUEST RANGE: <from Hz>,<to Hz>` | `SCAN RANGE: <from Hz>,<to Hz>` (possibly an adjusted range) |
 | `START SCAN: ` / `STOP SCAN: ` | `RESULT: 0` |
-| `GET FRAME: <číslo>` | `FRAME: <číslo>,<dBm>,<dBm>,…` nebo `FRAME: <číslo>,` (nic nového) |
+| `GET FRAME: <number>` | `FRAME: <number>,<dBm>,<dBm>,…` or `FRAME: <number>,` (nothing new) |
 
-Chování dotazování převzaté z originálního klienta `airview.jar` (třída
+Polling behavior adopted from the original `airview.jar` client (class
 `com.ubnt.device.remote.tcp.TCPConnection_v2`):
 
-- `GET FRAME` vždy nese číslo snímku: první dotaz `-9223372036854775808` (Java
-  `Long.MIN_VALUE`), po první odpovědi číslo snímku + 1, dál číslo posledního přijatého snímku.
-- Dotazy v pevném rytmu s adaptivním intervalem: začíná na 100 ms; když na jeden nový snímek
-  připadne víc než jedna odpověď „nic nového“, interval se prodlouží. Ustálí se zhruba na dvou
-  dotazech na snímek.
-- Na odpověď se čeká nejvýš 2 s, pak přijde další dotaz.
-- Změna rozsahu: `STOP SCAN` → `REQUEST RANGE` → `START SCAN`.
-- Hned po `START SCAN` vrací zařízení snímek 0 se samými `-150` (ještě nemá data).
+- `GET FRAME` always carries a frame number: the first request uses `-9223372036854775808`
+  (Java `Long.MIN_VALUE`), after the first response the frame number + 1, then the number of the
+  last received frame.
+- Requests are sent at a fixed rhythm with an adaptive interval: it starts at 100 ms; when more
+  than one "nothing new" response comes per new frame, the interval is lengthened. It settles at
+  roughly two requests per frame.
+- A response is awaited for at most 2 s, then the next request is sent.
+- Changing the range: `STOP SCAN` → `REQUEST RANGE` → `START SCAN`.
+- Right after `START SCAN` the device returns frame 0 filled with `-150` (no data yet).
 
-Na straně zařízení běží `spectralserver` ve smyčce skriptu `/sbin/airview`. Když delší dobu
-nedostane požadavek, ukončí se. Skript pak provede soft restart a vrátí zařízení do
-původního režimu (AP / stanice).
+On the device, `spectralserver` runs in a loop of the `/sbin/airview` script. When it receives
+no request for a longer time, it exits. The script then performs a soft restart and returns the
+device to its original mode (AP / station).
 
-Na rozdíl od originálu AirViewer navíc po 6 s bez odpovědi naváže nové spojení. Když už port
-18888 spojení odmítá a web odpovídá, pošle znovu `airview.cgi start=1`.
+Unlike the original, AirViewer also opens a new connection after 6 s without a response. If port
+18888 already refuses connections while the web interface responds, it sends
+`airview.cgi start=1` again.
 
-Formát záznamu (stejný jako u py-ubnt-airviewer): na každém řádku `<unix čas>\x01<řádek protokolu>`.
+Recording format (same as py-ubnt-airviewer): each line is `<unix time>\x01<protocol line>`.
 
-## Sestavení ze zdrojáků
+## Building from source
 
-Potřeba je Python 3.12 (64 bit) pro Windows.
+Requires Python 3.12 (64-bit) for Windows.
 
 ```powershell
 .\build.ps1
 ```
 
-Skript vytvoří virtuální prostředí `.venv`, nainstaluje závislosti z
+The script creates a `.venv` virtual environment, installs dependencies from
 [`requirements.txt`](requirements.txt) (PySide6-Essentials, pyqtgraph, numpy, PyInstaller)
-a zabalí `dist\AirViewer.exe`. Když je `AirViewer.exe` zrovna spuštěný, použij jiný název:
-`.\build.ps1 -Name AirViewer-test`.
+and packages `dist\AirViewer.exe`. If `AirViewer.exe` is currently running, use a different
+name: `.\build.ps1 -Name AirViewer-test`.
 
-Spuštění ze zdrojáků:
+Running from source:
 
 ```powershell
 .venv\Scripts\python.exe run.py
 ```
 
-### Testování bez zařízení
+### Testing without a device
 
-[`tools/fake_device.py`](tools/fake_device.py) simuluje web i airView server zařízení
-(přihlášení `ubnt` / `ubnt`):
+[`tools/fake_device.py`](tools/fake_device.py) simulates the device's web interface and
+airView server (login `ubnt` / `ubnt`):
 
 ```powershell
 .venv\Scripts\python.exe tools\fake_device.py --http-port 28080 --airview-port 28888
 ```
 
-V aplikaci pak zadej adresu `http://127.0.0.1:28080` a v rozšířeném nastavení port airView 28888.
-Simulátor umí napodobit i chyby skutečného zařízení – `--idle-exit`, `--teardown`,
-`--hang-prob`, `--hang-after`, `--lose-every`, `--stall` (podrobnosti v `--help`).
+In the app, enter the address `http://127.0.0.1:28080` and set the airView port to 28888 in the
+advanced settings. The simulator can also mimic faults of the real device – `--idle-exit`,
+`--teardown`, `--hang-prob`, `--hang-after`, `--lose-every`, `--stall` (details in `--help`).
 
-### Struktura
+### Project structure
 
 ```text
-airviewer/protocol.py   komunikace se zařízením, simulátor dat, přehrávání záznamů
+airviewer/protocol.py   device communication, data simulator, recording playback
 airviewer/app.py        GUI (PySide6 + pyqtgraph)
-run.py                  vstupní bod
-build.ps1               sestavení EXE (PyInstaller)
-tools/fake_device.py    simulátor zařízení pro testy
-tools/make_icon.py      generuje ikonu aplikace
+run.py                  entry point
+build.ps1               EXE build (PyInstaller)
+tools/fake_device.py    device simulator for testing
+tools/make_icon.py      generates the application icon
 ```
 
-## Poděkování a upozornění
+## Credits and disclaimer
 
-- Základ protokolu pochází z projektu
-  [AnyWi/py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer) (BSD).
-- Projekt není nijak spojen se společností Ubiquiti Inc. ani jí podporován. Ubiquiti, airMAX,
-  airOS a airView jsou ochranné známky Ubiquiti Inc.
-- Repozitář neobsahuje žádné soubory z firmwaru Ubiquiti ani originální `airview.jar`.
+- The protocol basics come from the
+  [AnyWi/py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer) project (BSD).
+- This project is not affiliated with or endorsed by Ubiquiti Inc. Ubiquiti, airMAX, airOS and
+  airView are trademarks of Ubiquiti Inc.
+- This repository contains no files from Ubiquiti firmware and not the original `airview.jar`.
