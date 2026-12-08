@@ -49,24 +49,30 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .i18n import tr
+
 
 class AirViewError(Exception):
     """Chyba se srozumitelnou zprávou pro uživatele."""
 
 
+class AuthError(AirViewError):
+    """Špatné jméno nebo heslo – nemá smysl to zkoušet znovu."""
+
+
 # --------------------------------------------------------------------------- #
 #  Frekvenční rozsahy
 # --------------------------------------------------------------------------- #
-# (popis, od MHz, do MHz);  None = celý rozsah zařízení, -1 = vlastní
+# (popis – překládá se až při zobrazení, od MHz, do MHz);  None = celý rozsah zařízení, -1 = vlastní
 RANGE_PRESETS = [
-    ("Celý rozsah zařízení", None, None),
+    ("Full device range", None, None),
     ("5 GHz – 5150–5875 MHz", 5150, 5875),
     ("5 GHz – U-NII-1 (5150–5250 MHz)", 5150, 5250),
     ("5 GHz – U-NII-2 (5250–5350 MHz)", 5250, 5350),
     ("5 GHz – U-NII-2e (5470–5725 MHz)", 5470, 5725),
     ("5 GHz – U-NII-3 (5725–5875 MHz)", 5725, 5875),
-    ("2,4 GHz (2402–2497 MHz)", 2402, 2497),
-    ("Vlastní (od – do)", -1, -1),
+    ("2.4 GHz (2402–2497 MHz)", 2402, 2497),
+    ("Custom (from – to)", -1, -1),
 ]
 
 # Když zařízení nepošle CONFIGURATION: nejdřív široký rozsah, pak užší.
@@ -187,7 +193,7 @@ def is_error_reply(line: str) -> bool:
 
 
 def _short(line: str, limit: int = 300) -> str:
-    return line if len(line) <= limit else f"{line[:limit]}… ({len(line)} znaků)"
+    return line if len(line) <= limit else tr("{line}… ({n} chars)", line=line[:limit], n=len(line))
 
 
 # --------------------------------------------------------------------------- #
@@ -262,11 +268,11 @@ class WebSession:
             _, url, text = self.request("/login.cgi", body, ctype)
             low = text.lower()
             if "invalid credentials" in low:
-                raise AirViewError("Neplatné uživatelské jméno nebo heslo.")
+                raise AuthError(tr("Invalid user name or password."))
             on_login_page = "login.cgi" in url and ('type="password"' in low or "name=\"password\"" in low)
             if not on_login_page:
                 return
-        raise AirViewError("Přihlášení se nezdařilo – zařízení stále vrací přihlašovací stránku.")
+        raise AirViewError(tr("Login failed – the device keeps returning the login page."))
 
     def device_info(self) -> dict:
         info: dict = {}
@@ -298,7 +304,7 @@ class WebSession:
             self.request("/airview.cgi", b"start=1", "application/x-www-form-urlencoded")
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
-                raise AirViewError("Zařízení nepodporuje airView (/airview.cgi nenalezeno).") from exc
+                raise AirViewError(tr("The device does not support airView (/airview.cgi not found).")) from exc
             self.request("/airview.cgi?start=1")
 
 
@@ -321,7 +327,7 @@ class LineSocket:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise AirViewError(f"Zařízení neodpovědělo do {timeout:.0f} s.")
+                raise AirViewError(tr("The device did not respond within {t:.0f} s.", t=timeout))
             line = self.poll_line(min(remaining, 2.0))
             if line is not None:
                 return line
@@ -340,7 +346,7 @@ class LineSocket:
             except (socket.timeout, BlockingIOError):
                 return None
             if not chunk:
-                raise AirViewError("Zařízení ukončilo spojení.")
+                raise AirViewError(tr("The device closed the connection."))
             self.buf += chunk
         line, self.buf = self.buf.split(b"\n", 1)
         return line.decode("ascii", "replace").strip()
@@ -383,12 +389,14 @@ class DebugLog:
         if line.startswith("FRAME"):
             if line == self._last_frame:
                 self._repeats += 1
-                self.write("<", f"FRAME stejný jako předchozí (opakování {self._repeats}, {len(line)} znaků)")
+                self.write("<", tr("FRAME identical to the previous one (repeat {n}, {chars} chars)",
+                                     n=self._repeats, chars=len(line)))
                 return
             self._last_frame, self._repeats = line, 0
             if self.size > self.MAX_FULL:
                 nr = line.split(":", 1)[1].split(",", 1)[0].strip()
-                self.write("<", f"FRAME {nr} ({line.count(',')} hodnot, log už je velký – zkráceno)")
+                self.write("<", tr("FRAME {nr} ({n} values, log is already large – abbreviated)",
+                                         nr=nr, n=line.count(",")))
                 return
         self.write("<", line)
 
@@ -538,7 +546,7 @@ class LiveSource(Source):
             from . import __version__
             self.sink = _TeeSink(sink, self.dbg)
             c = dataclasses.replace(cfg, password="***")
-            self.dbg.write("START", f"AirViewer {__version__} – ladicí log, nastavení: {c}")
+            self.dbg.write("START", tr("AirViewer {version} – debug log, settings: {cfg}", version=__version__, cfg=c))
         self.rec: Recorder | None = None
         self._ls: LineSocket | None = None
         self._info: dict = {}
@@ -552,7 +560,7 @@ class LiveSource(Source):
         cfg = self.cfg
         if cfg.record_path:
             self.rec = Recorder(cfg.record_path)
-            self.sink.log(f"Nahrávám data do {cfg.record_path}")
+            self.sink.log(tr("Recording data to {path}", path=cfg.record_path))
         ls = None
         if not cfg.skip_login:
             # airView může na zařízení ještě běžet (čeká na klienta až 90 s) – zkusit rovnou
@@ -562,12 +570,12 @@ class LiveSource(Source):
                 session = self._login()
                 self._info = session.device_info()
                 if self._info:
-                    self.sink.log(f"Zařízení: {self._info}")
+                    self.sink.log(tr("Device: {text}", text=self._info))
                 self.sink.device(self._describe(self._info))
-                self.sink.status("Zapínám airView na zařízení…")
+                self.sink.status(tr("Starting airView on the device…"))
                 session.start_airview()
-                self.sink.log("airview.cgi: start=1 odesláno – zařízení přepíná rádio, "
-                              "chvíli může být úplně nedostupné")
+                self.sink.log(tr("airview.cgi: start=1 sent – the device is switching the radio and may be "
+                                 "completely unreachable for a while"))
                 self._halt.wait(2.0)
             else:
                 self.sink.device(self._describe(self._info))
@@ -592,7 +600,7 @@ class LiveSource(Source):
         name = info.get("model") or info.get("hostname") or self.cfg.host
         if info.get("mac"):
             name += f" ({info['mac']})"
-        return f"{name} na ubnt://{self.cfg.host}:{self.cfg.airview_port}"
+        return tr("{name} at ubnt://{host}:{port}", name=name, host=self.cfg.host, port=self.cfg.airview_port)
 
     def _login(self) -> WebSession:
         cfg = self.cfg
@@ -600,14 +608,14 @@ class LiveSource(Source):
         last = ""
         for scheme in schemes:
             if self.halted:
-                raise AirViewError("Přerušeno.")
+                raise AirViewError(tr("Interrupted."))
             trace = (lambda text: self.dbg.write("HTTP", text)) if self.dbg else None
             session = WebSession(cfg.host, scheme, cfg.web_port, trace=trace)
-            self.sink.status(f"Přihlašuji se k {session.base} …")
-            self.sink.log(f"Přihlášení: {session.base}/login.cgi (uživatel {cfg.username})")
+            self.sink.status(tr("Logging in to {base} …", base=session.base))
+            self.sink.log(tr("Login: {base}/login.cgi (user {user})", base=session.base, user=cfg.username))
             try:
                 session.login(cfg.username, cfg.password)
-                self.sink.log("Přihlášení OK")
+                self.sink.log(tr("Login OK"))
                 return session
             except AirViewError:
                 raise
@@ -615,8 +623,8 @@ class LiveSource(Source):
                 last = f"{session.base}: HTTP {exc.code} {exc.reason}"
             except (urllib.error.URLError, OSError) as exc:
                 last = f"{session.base}: {getattr(exc, 'reason', exc)}"
-            self.sink.log(f"Chyba: {last}")
-        raise AirViewError(f"Nelze se připojit k webovému rozhraní zařízení.\n{last}")
+            self.sink.log(tr("Error: {msg}", msg=last))
+        raise AirViewError(tr("Cannot connect to the device web interface.\n{last}", last=last))
 
     def _send(self, ls: LineSocket, cmd: str) -> None:
         ls.send(cmd + "\n")
@@ -632,7 +640,7 @@ class LiveSource(Source):
             line = ls.readline(timeout, on_wait)
         except AirViewError as exc:
             if self.dbg:
-                self.dbg.write("TCP", f"čtení selhalo: {exc}")
+                self.dbg.write("TCP", tr("read failed: {exc}", exc=exc))
             raise
         self._log_rx(line)
         return line
@@ -655,12 +663,14 @@ class LiveSource(Source):
             sock = socket.create_connection((cfg.host, cfg.airview_port), timeout=timeout)
         except OSError as exc:
             if self.dbg:
-                self.dbg.write("TCP", f"spojení s {cfg.host}:{cfg.airview_port} selhalo po "
-                                      f"{time.monotonic() - t0:.1f} s: {exc!r}")
+                self.dbg.write("TCP", tr("connection to {host}:{port} failed after {t:.1f} s: {exc!r}",
+                                         host=cfg.host, port=cfg.airview_port, t=time.monotonic() - t0, exc=exc))
             raise
         if self.dbg:
-            self.dbg.write("TCP", f"spojeno s {cfg.host}:{cfg.airview_port} za {time.monotonic() - t0:.2f} s "
-                                  f"(lokálně {sock.getsockname()[0]}:{sock.getsockname()[1]})")
+            local = sock.getsockname()
+            self.dbg.write("TCP", tr("connected to {host}:{port} in {t:.2f} s (local {lhost}:{lport})",
+                                     host=cfg.host, port=cfg.airview_port, t=time.monotonic() - t0,
+                                     lhost=local[0], lport=local[1]))
         return sock
 
     def _reply(self, ls: LineSocket, timeout: float = 15.0):
@@ -678,7 +688,7 @@ class LiveSource(Source):
         if key == "SCAN RANGE" and parse_range(val):
             return parse_range(val)
         if is_error_reply(line):
-            self.sink.log(f"Zařízení odmítlo rozsah {lo:g}–{hi:g} MHz")
+            self.sink.log(tr("The device rejected range {lo:g}–{hi:g} MHz", lo=lo, hi=hi))
             return None
         return lo * 1e6, hi * 1e6
 
@@ -686,11 +696,11 @@ class LiveSource(Source):
         self._send(ls, "START SCAN: ")
         key, val, line = self._reply(ls, timeout)
         if is_error_reply(line) or (key == "RESULT" and val not in ("", "0")):
-            raise AirViewError(f"Zařízení odmítlo spustit skenování: {line}")
+            raise AirViewError(tr("The device refused to start scanning: {line}", line=line))
 
     def _try_existing(self) -> LineSocket | None:
         cfg = self.cfg
-        self.sink.status(f"Zkouším, jestli airView na {cfg.host} už běží…")
+        self.sink.status(tr("Checking whether airView is already running on {host}…", host=cfg.host))
         try:
             sock = self._connect(3)
         except OSError:
@@ -701,12 +711,13 @@ class LiveSource(Source):
         try:
             self._handshake(ls)
         except (OSError, AirViewError) as exc:
-            self.sink.log(f"airView port je otevřený, ale spojení selhalo: {exc}")
+            self.sink.log(tr("airView port is open, but the connection failed: {exc}", exc=exc))
             with self._lock:
                 ls.close()
                 self._ls = None
             return None
-        self.sink.log("airView už na zařízení běžel – připojeno rovnou, bez nového přepínání rádia")
+        self.sink.log(tr("airView was already running on the device – connected directly, "
+                          "without switching the radio again"))
         return ls
 
     def _web_alive(self) -> bool:
@@ -715,11 +726,12 @@ class LiveSource(Source):
         try:
             socket.create_connection((cfg.host, port), timeout=2).close()
             alive = True
-            msg = f"Diagnostika: web zařízení (port {port}) odpovídá – čeká se jen na airView server"
+            msg = tr("Diagnostics: device web interface (port {port}) responds – only waiting for the airView server",
+                     port=port)
         except OSError:
             alive = False
-            msg = (f"Diagnostika: web zařízení (port {port}) NEODPOVÍDÁ – zařízení je dočasně "
-                   f"celé nedostupné (přepíná rádio)")
+            msg = tr("Diagnostics: device web interface (port {port}) does NOT respond – the whole device is "
+                     "temporarily unreachable (switching the radio)", port=port)
         self.sink.log(msg)
         return alive
 
@@ -729,16 +741,16 @@ class LiveSource(Source):
         Bezpečné opakovat: zařízení airView spustí jen tehdy, když neběží (/sbin/airview
         status). Dokud se po skončení ještě vrací do AP (teardown + soft restart), požadavek
         ignoruje – proto se během čekání posílá opakovaně."""
-        self.sink.log("airView server nepřijímá spojení – posílám znovu airview.cgi start=1")
+        self.sink.log(tr("airView server is not accepting connections – sending airview.cgi start=1 again"))
         try:
             session = self._login()
             session.start_airview()
+        except AuthError:
+            raise
         except AirViewError as exc:
-            if "heslo" in str(exc):
-                raise
-            self.sink.log(f"Opětovné zapnutí airView se nepovedlo: {exc}")
+            self.sink.log(tr("Restarting airView failed: {exc}", exc=exc))
         except (urllib.error.URLError, OSError) as exc:
-            self.sink.log(f"Opětovné zapnutí airView se nepovedlo: {getattr(exc, 'reason', exc)}")
+            self.sink.log(tr("Restarting airView failed: {exc}", exc=getattr(exc, "reason", exc)))
 
     def _handshake_with_retry(self, timeout: float | None = None, restart=None) -> LineSocket:
         """Připojení + CONNECT/REQUEST RANGE/START SCAN, opakovaně až do `timeout` s.
@@ -750,10 +762,10 @@ class LiveSource(Source):
         deadline = t_start + (cfg.start_timeout if timeout is None else timeout)
         last_diag = t_start
         last_restart = t_start - 10.0
-        self.sink.status(f"Připojuji se k airView serveru {cfg.host}:{cfg.airview_port} …")
+        self.sink.status(tr("Connecting to airView server {host}:{port} …", host=cfg.host, port=cfg.airview_port))
         while True:
             if self.halted:
-                raise AirViewError("Přerušeno.")
+                raise AirViewError(tr("Interrupted."))
             ls = None
             try:
                 sock = self._connect(4)
@@ -764,13 +776,13 @@ class LiveSource(Source):
                 return ls
             except (OSError, AirViewError) as exc:
                 if self.halted:
-                    raise AirViewError("Přerušeno.") from exc
+                    raise AirViewError(tr("Interrupted.")) from exc
                 if ls:
                     with self._lock:
                         ls.close()
                         self._ls = None
                 now = time.monotonic()
-                self.sink.log(f"airView zatím neodpovídá ({now - t_start:.0f} s): {exc}")
+                self.sink.log(tr("airView not responding yet ({t:.0f} s): {exc}", t=now - t_start, exc=exc))
                 refused = isinstance(exc, ConnectionRefusedError)
                 if (restart and refused and now - last_restart >= 20.0) or now - last_diag >= 12:
                     last_diag = now
@@ -779,16 +791,16 @@ class LiveSource(Source):
                         restart()
                         now = time.monotonic()
                 if now > deadline:
-                    raise AirViewError(
-                        f"airView server {cfg.host}:{cfg.airview_port} neodpovídá ani po "
-                        f"{now - t_start:.0f} s.\n{exc}\n\n"
-                        "Zařízení bývá při přepínání rádia chvíli úplně nedostupné. Pokud je ve webu "
-                        "zařízení „Wireless Mode: Spectrum Analyzer“, zkus Soubor → Připojit znovu (F5) – "
-                        "AirViewer se připojí rovnou. Případně prodluž „Čekat na start airView“ "
-                        "v rozšířeném nastavení."
-                    ) from exc
-                self.sink.status(f"Čekám, až zařízení spustí airView… {now - t_start:.0f} / "
-                                 f"{deadline - t_start:.0f} s")
+                    raise AirViewError(tr(
+                        "airView server {host}:{port} still not responding after {t:.0f} s.\n{exc}\n\n"
+                        "The device is often completely unreachable for a while when switching the radio. If the "
+                        "device web interface shows \"Wireless Mode: Spectrum Analyzer\", try File → Reconnect (F5) – "
+                        "AirViewer will connect directly. Alternatively, increase \"Wait for airView to start\" "
+                        "in the advanced settings.",
+                        host=cfg.host, port=cfg.airview_port, t=now - t_start, exc=exc,
+                    )) from exc
+                self.sink.status(tr("Waiting for the device to start airView… {t:.0f} / {total:.0f} s",
+                                    t=now - t_start, total=deadline - t_start))
                 self._halt.wait(1.0)
 
     def _handshake(self, ls: LineSocket) -> None:
@@ -797,16 +809,17 @@ class LiveSource(Source):
         if key == "CONFIGURATION":
             self.devcfg = parse_configuration(val)
             d = self.devcfg
-            self.sink.log(
-                f"Konfigurace: {d.get('model', '?')}, firmware {d.get('firmware', '?')}, "
-                f"rozsah {d.get('min_mhz', '?')}–{d.get('max_mhz', '?')} MHz, "
-                f"rozlišení {d.get('resolution_mhz', 0) * 1000:g} kHz, "
-                f"{len(d.get('bands', []))} pásem, {len(d.get('channels', []))} kanálů")
+            self.sink.log(tr(
+                "Configuration: {model}, firmware {fw}, range {lo}–{hi} MHz, resolution {res:g} kHz, "
+                "{bands} bands, {channels} channels",
+                model=d.get("model", "?"), fw=d.get("firmware", "?"), lo=d.get("min_mhz", "?"),
+                hi=d.get("max_mhz", "?"), res=d.get("resolution_mhz", 0) * 1000,
+                bands=len(d.get("bands", [])), channels=len(d.get("channels", []))))
             self.sink.config(self.devcfg)
             if not self._info and d.get("model"):
                 self.sink.device(self._describe({"model": d["model"], "mac": d.get("mac", "")}))
         elif is_error_reply(line):
-            raise AirViewError(f"Zařízení odmítlo spojení: {line}")
+            raise AirViewError(tr("The device refused the connection: {line}", line=line))
 
         if self._wanted:
             candidates = [self._wanted]
@@ -820,7 +833,8 @@ class LiveSource(Source):
             if rng:
                 break
         if rng is None:
-            raise AirViewError(f"Zařízení odmítlo požadovaný frekvenční rozsah ({lo:g}–{hi:g} MHz).")
+            raise AirViewError(tr("The device rejected the requested frequency range ({lo:g}–{hi:g} MHz).",
+                                   lo=lo, hi=hi))
         self.sink.range(*rng)
         self._start_scan(ls)
         self._scan_started = time.monotonic()
@@ -830,16 +844,16 @@ class LiveSource(Source):
         self._send(ls, "STOP SCAN: ")
         key, val, line = self._reply(ls, timeout)
         if key != "RESULT" or val not in ("", "0"):
-            self.sink.log(f"STOP SCAN: neočekávaná odpověď {_short(line)}")
+            self.sink.log(tr("STOP SCAN: unexpected reply {line}", line=_short(line)))
 
     def _change_range(self, ls: LineSocket, lo: float, hi: float) -> LineSocket:
-        self.sink.status(f"Měním rozsah na {lo:g}–{hi:g} MHz…")
+        self.sink.status(tr("Changing range to {lo}–{hi} MHz…", lo=f"{lo:g}", hi=f"{hi:g}"))
         try:
             # zařízení může ještě dokončovat průchod pásmem → delší limit
             self._stop_scan(ls, timeout=45.0)
             rng = self._set_range(ls, lo, hi, timeout=45.0)
             if rng is None:
-                self.sink.status(f"Zařízení rozsah {lo:g}–{hi:g} MHz odmítlo")
+                self.sink.status(tr("The device rejected range {lo:g}–{hi:g} MHz", lo=lo, hi=hi))
             else:
                 self._wanted = (lo, hi)
                 self.sink.range(*rng)
@@ -850,7 +864,7 @@ class LiveSource(Source):
             if self.halted:
                 raise
             self._wanted = (lo, hi)
-            self.sink.log(f"Změna rozsahu na stávajícím spojení selhala ({exc}), připojuji znovu")
+            self.sink.log(tr("Changing the range on the existing connection failed ({exc}), reconnecting", exc=exc))
             return self._reconnect()
 
     def _reconnect(self) -> LineSocket:
@@ -870,7 +884,7 @@ class LiveSource(Source):
             line = ls.poll_line(timeout)
         except (OSError, AirViewError) as exc:
             if self.dbg:
-                self.dbg.write("TCP", f"čtení selhalo: {exc}")
+                self.dbg.write("TCP", tr("read failed: {exc}", exc=exc))
             raise
         if line is not None:
             self._log_rx(line)
@@ -896,7 +910,7 @@ class LiveSource(Source):
         seq = FIRST_FRAME_SEQ
         pacer = PollPacer()
         t_new = t_reply = t_status = time.monotonic()
-        self.sink.status("Čekám na první snímek…")
+        self.sink.status(tr("Waiting for the first frame…"))
         while not self.halted:
             pending = self._take_pending_range()
             if pending:
@@ -917,20 +931,21 @@ class LiveSource(Source):
                     lost_total += 1
                     silent = time.monotonic() - t_reply
                     if self.dbg:
-                        self.dbg.write("TCP", f"bez odpovědi do {cfg.reply_timeout:g} s ({unanswered}× po sobě, "
-                                              f"ticho {silent:.1f} s) – ptám se znovu")
+                        self.dbg.write("TCP", tr("no reply within {t:g} s ({n}× in a row, silent for {s:.1f} s) – asking again",
+                                                 t=cfg.reply_timeout, n=unanswered, s=silent))
                     if silent < (cfg.stall_timeout if new_frames else cfg.first_stall_timeout):
-                        self.sink.status(f"Zařízení neodpovídá {silent:.0f} s – ptám se znovu…")
+                        self.sink.status(tr("The device has not responded for {s:.0f} s – asking again…", s=silent))
                         continue
                     stalls += 1
-                    raise AirViewError(f"Zařízení neodpovědělo na {unanswered} dotazů po sobě ({silent:.0f} s).")
+                    raise AirViewError(tr("The device did not answer {n} requests in a row ({s:.0f} s).",
+                                           n=unanswered, s=silent))
             except (OSError, AirViewError) as exc:
                 if self.halted:
                     return
                 if restarts >= cfg.max_restarts:
-                    raise AirViewError(f"Zařízení přestalo posílat data.\n{exc}") from exc
+                    raise AirViewError(tr("The device stopped sending data.\n{exc}", exc=exc)) from exc
                 restarts += 1
-                self.sink.log(f"{exc} – navazuji nové spojení ({restarts}/{cfg.max_restarts})")
+                self.sink.log(tr("{exc} – opening a new connection ({n}/{max})", exc=exc, n=restarts, max=cfg.max_restarts))
                 ls = self._reconnect()
                 seq = FIRST_FRAME_SEQ
                 last_nr = None
@@ -939,7 +954,7 @@ class LiveSource(Source):
                 continue
 
             if unanswered:
-                self.sink.log(f"Zařízení znovu odpovídá (po {unanswered} nezodpovězených dotazech)")
+                self.sink.log(tr("The device responds again (after {n} unanswered requests)", n=unanswered))
                 unanswered = 0
             while line is not None:              # odpověď + další, které už dorazily
                 t_reply = now = time.monotonic()
@@ -962,31 +977,34 @@ class LiveSource(Source):
                         pacer.not_ready()
                         placeholders += 1
                         if placeholders in (1, 20) or placeholders % 100 == 0:
-                            self.sink.log(f"Snímek {nr} zatím bez dat (samé {nodata:g}), čekám… ({placeholders}×)")
+                            self.sink.log(tr("Frame {nr} has no data yet (all {nodata:g}), waiting… ({n}×)",
+                                             nr=nr, nodata=nodata, n=placeholders))
                         if new_frames == 0 and now - t_status >= 1.0:
                             t_status = now
-                            self.sink.status(f"Čekám na první snímek – zařízení prochází pásmo… "
-                                             f"{now - self._scan_started:.0f} s")
+                            self.sink.status(tr("Waiting for the first frame – the device is sweeping the band… {t:.0f} s",
+                                                t=now - self._scan_started))
                     else:
                         old_interval = pacer.interval
                         pacer.new_frame(now)
                         if self.dbg and abs(pacer.interval - old_interval) >= 0.0005:
-                            self.dbg.write("PACE", f"interval dotazů {old_interval * 1000:.0f} → "
-                                                   f"{pacer.interval * 1000:.0f} ms")
+                            self.dbg.write("PACE", tr("request interval {a:.0f} → {b:.0f} ms",
+                                                      a=old_interval * 1000, b=pacer.interval * 1000))
                         new_frames += 1
                         restarts = 0
                         if new_frames <= 5 or new_frames % 100 == 0:
                             empty = int(np.count_nonzero(vals <= nodata))
-                            self.sink.log(
-                                f"Snímek {nr}: {vals.size} hodnot, {vals[vals > nodata].min():g} až "
-                                f"{vals.max():g} dBm, {empty} bez dat, +{now - t_new:.1f} s")
+                            self.sink.log(tr(
+                                "Frame {nr}: {n} values, {lo:g} to {hi:g} dBm, {empty} without data, +{dt:.1f} s",
+                                nr=nr, n=vals.size, lo=vals[vals > nodata].min(), hi=vals.max(),
+                                empty=empty, dt=now - t_new))
                             if new_frames % 100 == 0 and self.dbg:
-                                self.dbg.write("STAT", f"{new_frames} nových snímků, {not_ready} odpovědí "
-                                                       f"„nic nového“, {lost_total} nezodpovězených dotazů, "
-                                                       f"{stalls}× nové spojení, interval dotazů "
-                                                       f"{pacer.interval * 1000:.0f} ms")
+                                self.dbg.write("STAT", tr(
+                                    "{new} new frames, {nr} \"nothing new\" replies, {lost} unanswered requests, "
+                                    "{stalls}× reconnected, request interval {iv:.0f} ms",
+                                    new=new_frames, nr=not_ready, lost=lost_total, stalls=stalls,
+                                    iv=pacer.interval * 1000))
                         if new_frames == 1:
-                            self.sink.status("Skenuji…")
+                            self.sink.status(tr("Scanning…"))
                         t_new = now
                         last_nr = nr
                         self.sink.frame(time.time(), nr, vals)
@@ -1097,9 +1115,9 @@ class DemoSource(Source):
 
     def work(self) -> None:
         cfg = DEMO_CONFIG
-        self.sink.device("DEMO – simulovaná data")
+        self.sink.device(tr("DEMO – simulated data"))
         self.sink.config(cfg)
-        self.sink.status("Demo režim")
+        self.sink.status(tr("Demo mode"))
         lo, hi = cfg["min_mhz"], cfg["max_mhz"]
         sim = None
         nr = 0
@@ -1123,8 +1141,8 @@ class ReplaySource(Source):
         self.speed = speed
 
     def work(self) -> None:
-        self.sink.device(f"Záznam {os.path.basename(self.path)}")
-        self.sink.status("Přehrávám záznam…")
+        self.sink.device(tr("Recording {name}", name=os.path.basename(self.path)))
+        self.sink.status(tr("Playing recording…"))
         rng = requested = None
         nodata = NODATA
         last_nr = last_vals = prev_ts = None
@@ -1165,7 +1183,7 @@ class ReplaySource(Source):
                             rng = requested
                         else:
                             rng = (0.0, len(vals) * 1e6)
-                            self.sink.log("V záznamu chybí frekvenční rozsah – osa X ukazuje čísla binů.")
+                            self.sink.log(tr("The recording lacks the frequency range – the X axis shows bin numbers."))
                         self.sink.range(*rng)
                     if prev_ts is not None:
                         delay = (ts - prev_ts) / self.speed if self.speed > 0 else 0.01
@@ -1174,5 +1192,5 @@ class ReplaySource(Source):
                     self.sink.frame(ts, nr, vals)
                     count += 1
         if count == 0:
-            raise AirViewError("Soubor neobsahuje žádné snímky (FRAME).")
-        self.sink.status(f"Přehrávání dokončeno ({count} snímků)")
+            raise AirViewError(tr("The file contains no frames (FRAME)."))
+        self.sink.status(tr("Playback finished ({n} frames)", n=count))

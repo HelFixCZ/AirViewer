@@ -19,7 +19,7 @@ from PySide6.QtCore import (  # noqa: E402
     QObject, QPointF, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (  # noqa: E402
-    QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
+    QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (  # noqa: E402
     QPushButton, QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import __version__  # noqa: E402
+from . import __version__, i18n  # noqa: E402
+from .i18n import fmt_num, tr  # noqa: E402
 from .protocol import (  # noqa: E402
     NODATA, RANGE_PRESETS, DemoSource, LiveConfig, LiveSource, ReplaySource, Sink,
 )
@@ -84,11 +85,6 @@ def decimals_for(step: float) -> int:
         if abs(round(step, dec) - step) < 1e-9:
             return dec
     return 4
-
-
-def fmt_num(value: float, dec: int = 0) -> str:
-    text = f"{value:,.{dec}f}"
-    return text.replace(",", " ").replace(".", ",")
 
 
 def range_to_mhz(lo: float, hi: float) -> tuple[float, float]:
@@ -208,7 +204,7 @@ class BridgeSink(Sink):
 #  Grafické prvky
 # --------------------------------------------------------------------------- #
 class NiceAxis(pg.AxisItem):
-    """Osa s „hezkými“ kroky (1-2-2,5-5) a českým formátem čísel."""
+    """Osa s „hezkými“ kroky (1-2-2,5-5) a formátem čísel podle jazyka."""
 
     def __init__(self, orientation, px: int = 70, **kw):
         super().__init__(orientation, **kw)
@@ -307,7 +303,7 @@ class SeriesLegend(QWidget):
         self.setFont(font)
         self.setFixedHeight(22)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Kliknutím křivku skryješ / zobrazíš")
+        self.setToolTip(tr("Click to hide / show the trace"))
 
     def sizeHint(self):
         fm = self.fontMetrics()
@@ -448,29 +444,29 @@ def default_log_dir() -> str:
     return os.path.join(default_record_dir(), "logs")
 
 
-REPLAY_SPEEDS = [("1× (reálný čas)", 1.0), ("2×", 2.0), ("5×", 5.0), ("10×", 10.0),
-                 ("50×", 50.0), ("Co nejrychleji", 0.0)]
+REPLAY_SPEEDS = [("1× (real time)", 1.0), ("2×", 2.0), ("5×", 5.0), ("10×", 10.0),
+                 ("50×", 50.0), ("As fast as possible", 0.0)]
 
 
 def ask_replay(parent) -> tuple[str, float] | None:
     settings = QSettings("AirViewer", "AirViewer")
     start = settings.value("replay_dir", default_record_dir())
-    path, _ = QFileDialog.getOpenFileName(parent, "Přehrát záznam", start,
-                                          "Záznamy airView (*.dat *.txt *.log);;Všechny soubory (*)")
+    path, _ = QFileDialog.getOpenFileName(parent, tr("Play recording"), start,
+                                          tr("airView recordings (*.dat *.txt *.log);;All files (*)"))
     if not path:
         return None
     settings.setValue("replay_dir", os.path.dirname(path))
-    label, ok = QInputDialog.getItem(parent, "Rychlost přehrávání", "Rychlost:",
-                                     [s[0] for s in REPLAY_SPEEDS], 3, False)
+    labels = [tr(s[0]) for s in REPLAY_SPEEDS]
+    label, ok = QInputDialog.getItem(parent, tr("Playback speed"), tr("Speed:"), labels, 3, False)
     if not ok:
         return None
-    return path, dict(REPLAY_SPEEDS)[label]
+    return path, REPLAY_SPEEDS[labels.index(label)][1]
 
 
 class ConnectDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, state: dict | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Připojení k zařízení – AirViewer")
+        self.setWindowTitle(tr("Connect to device – AirViewer"))
         self.setWindowIcon(make_icon())
         self.s = QSettings("AirViewer", "AirViewer")
         self.kind: str | None = None
@@ -478,25 +474,36 @@ class ConnectDialog(QDialog):
         s = self.s
         remember = s.value("remember", False, type=bool)
 
-        title = QLabel("Připojení k zařízení Ubiquiti airMAX")
+        title = QLabel(tr("Connect to a Ubiquiti airMAX device"))
         f = title.font()
         f.setPointSizeF(f.pointSizeF() + 3)
         f.setBold(True)
         title.setFont(f)
+        self.cmb_lang = QComboBox()
+        for code, name in i18n.LANGUAGES.items():
+            self.cmb_lang.addItem(name, code)
+        self.cmb_lang.setCurrentIndex(list(i18n.LANGUAGES).index(i18n.language()))
+        self.cmb_lang.currentIndexChanged.connect(self._language_changed)
+        head = QHBoxLayout()
+        head.addWidget(title)
+        head.addStretch(1)
+        head.addWidget(QLabel(tr("Language:")))
+        head.addWidget(self.cmb_lang)
 
         self.ed_host = QLineEdit(s.value("host", "192.168.1.20"))
-        self.ed_host.setPlaceholderText("např. 192.168.1.20")
+        self.ed_host.setPlaceholderText(tr("e.g. 192.168.1.20"))
         self.ed_user = QLineEdit(s.value("user", "ubnt"))
         self.ed_pass = QLineEdit(s.value("password", "") if remember else "")
         self.ed_pass.setEchoMode(QLineEdit.EchoMode.Password)
-        self.cb_remember = QCheckBox("Zapamatovat heslo")
-        self.cb_remember.setToolTip("Heslo se uloží nešifrovaně do registru Windows (HKCU\\Software\\AirViewer).")
+        self.cb_remember = QCheckBox(tr("Remember password"))
+        self.cb_remember.setToolTip(tr("The password is stored unencrypted in the Windows registry "
+                                       "(HKCU\\Software\\AirViewer)."))
         self.cb_remember.setChecked(remember)
 
         self._updating = False
         self.cmb_range = QComboBox()
         for label, _, _ in RANGE_PRESETS:
-            self.cmb_range.addItem(label)
+            self.cmb_range.addItem(tr(label))
         self.sp_lo = QDoubleSpinBox()
         self.sp_hi = QDoubleSpinBox()
         for sp, key, default in ((self.sp_lo, "range_lo", 5470.0), (self.sp_hi, "range_hi", 5725.0)):
@@ -508,9 +515,9 @@ class ConnectDialog(QDialog):
         self.custom_row = QWidget()
         cr = QHBoxLayout(self.custom_row)
         cr.setContentsMargins(0, 0, 0, 0)
-        cr.addWidget(QLabel("Od"))
+        cr.addWidget(QLabel(tr("From")))
         cr.addWidget(self.sp_lo)
-        cr.addWidget(QLabel("Do"))
+        cr.addWidget(QLabel(tr("To")))
         cr.addWidget(self.sp_hi)
         cr.addStretch(1)
         self.cmb_range.currentIndexChanged.connect(self._preset_changed)
@@ -518,20 +525,21 @@ class ConnectDialog(QDialog):
         self._preset_changed(self.cmb_range.currentIndex())
 
         form = QFormLayout()
-        form.addRow("Adresa zařízení:", self.ed_host)
-        form.addRow("Uživatel:", self.ed_user)
-        form.addRow("Heslo:", self.ed_pass)
+        form.addRow(tr("Device address:"), self.ed_host)
+        form.addRow(tr("User:"), self.ed_user)
+        form.addRow(tr("Password:"), self.ed_pass)
         form.addRow("", self.cb_remember)
-        form.addRow("Frekvenční rozsah:", self.cmb_range)
+        form.addRow(tr("Frequency range:"), self.cmb_range)
         form.addRow("", self.custom_row)
-        hint = QLabel("Čím menší rozsah, tím rychleji se grafy obnovují. Rozsah lze měnit i za běhu.")
+        hint = QLabel(tr("The narrower the range, the faster the charts update. "
+                          "The range can also be changed while running."))
         hint.setStyleSheet("color:#707070;")
         hint.setWordWrap(True)
         form.addRow("", hint)
 
         # --- rozšířené ---
         self.btn_adv = QToolButton()
-        self.btn_adv.setText("Rozšířené nastavení")
+        self.btn_adv.setText(tr("Advanced settings"))
         self.btn_adv.setCheckable(True)
         self.btn_adv.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_adv.setAutoRaise(True)
@@ -540,11 +548,11 @@ class ConnectDialog(QDialog):
         af = QFormLayout(self.adv)
         af.setContentsMargins(16, 0, 0, 0)
         self.cmb_scheme = QComboBox()
-        self.cmb_scheme.addItems(["Automaticky (HTTPS, pak HTTP)", "HTTPS", "HTTP"])
+        self.cmb_scheme.addItems([tr("Automatic (HTTPS, then HTTP)"), "HTTPS", "HTTP"])
         self.cmb_scheme.setCurrentIndex(s.value("scheme_idx", 0, type=int))
         self.sp_webport = QSpinBox()
         self.sp_webport.setRange(0, 65535)
-        self.sp_webport.setSpecialValueText("výchozí")
+        self.sp_webport.setSpecialValueText(tr("default"))
         self.sp_webport.setValue(s.value("web_port", 0, type=int))
         web_row = QWidget()
         wr = QHBoxLayout(web_row)
@@ -559,11 +567,12 @@ class ConnectDialog(QDialog):
         self.sp_timeout.setRange(5, 300)
         self.sp_timeout.setSuffix(" s")
         self.sp_timeout.setValue(s.value("start_timeout", 90, type=int))
-        self.sp_timeout.setToolTip("Po přepnutí do airView bývá zařízení chvíli nedostupné. "
-                                   "Zařízení samo čeká na klienta asi 90 s, pak se vrátí do běžného režimu.")
-        self.cb_skip = QCheckBox("airView už na zařízení běží – nepřihlašovat se přes web")
+        self.sp_timeout.setToolTip(tr("After switching to airView, the device is often unreachable for a while. "
+                                      "The device itself waits for a client for about 90 s, "
+                                      "then returns to normal mode."))
+        self.cb_skip = QCheckBox(tr("airView is already running on the device – don't log in via web"))
         self.cb_skip.setChecked(s.value("skip_login", False, type=bool))
-        self.cb_record = QCheckBox("Nahrávat data do složky:")
+        self.cb_record = QCheckBox(tr("Record data to folder:"))
         self.cb_record.setChecked(s.value("record", False, type=bool))
         self.ed_recdir = QLineEdit(s.value("record_dir", default_record_dir()))
         btn_browse = QToolButton()
@@ -574,29 +583,30 @@ class ConnectDialog(QDialog):
         rr.setContentsMargins(0, 0, 0, 0)
         rr.addWidget(self.ed_recdir, 1)
         rr.addWidget(btn_browse)
-        af.addRow("Webové rozhraní:", web_row)
-        af.addRow("Port airView:", self.sp_avport)
-        af.addRow("Čekat na start airView:", self.sp_timeout)
+        af.addRow(tr("Web interface:"), web_row)
+        af.addRow(tr("airView port:"), self.sp_avport)
+        af.addRow(tr("Wait for airView to start:"), self.sp_timeout)
         af.addRow("", self.cb_skip)
         af.addRow(self.cb_record, rec_row)
-        self.cb_debug = QCheckBox("Ukládat ladicí log – vše, co zařízení pošle (Dokumenty\\AirViewer\\logs)")
+        self.cb_debug = QCheckBox(tr("Save debug log – everything the device sends (Documents\\AirViewer\\logs)"))
         self.cb_debug.setChecked(s.value("debug_log", True, type=bool))
-        self.cb_debug.setToolTip("Každé připojení = jeden soubor. Hodí se pro analýzu, když něco nefunguje.")
+        self.cb_debug.setToolTip(tr("One file per connection. Useful for analysis when something doesn't work."))
         af.addRow("", self.cb_debug)
 
-        note = QLabel("Během skenování zařízení přeruší bezdrátový provoz (klienti se odpojí). "
-                      "Po odpojení AirVieweru se zařízení obvykle do ~10 s vrátí do běžného provozu.")
+        note = QLabel(tr("While scanning, the device interrupts wireless traffic (clients are disconnected). "
+                         "After AirViewer disconnects, the device usually returns to normal operation "
+                         "within ~10 s."))
         note.setWordWrap(True)
         note.setStyleSheet("color:#7a5a00; background:#fff6d5; border:1px solid #e8d48a; padding:6px;")
 
         btn_demo = QPushButton("Demo")
-        btn_demo.setToolTip("Simulovaná data bez zařízení")
+        btn_demo.setToolTip(tr("Simulated data without a device"))
         btn_demo.clicked.connect(self._demo)
-        btn_replay = QPushButton("Přehrát záznam…")
+        btn_replay = QPushButton(tr("Play recording…"))
         btn_replay.clicked.connect(self._replay)
-        btn_cancel = QPushButton("Zrušit")
+        btn_cancel = QPushButton(tr("Cancel"))
         btn_cancel.clicked.connect(self.reject)
-        self.btn_connect = QPushButton("Připojit")
+        self.btn_connect = QPushButton(tr("Connect"))
         self.btn_connect.setDefault(True)
         self.btn_connect.clicked.connect(self._connect)
         buttons = QHBoxLayout()
@@ -607,7 +617,7 @@ class ConnectDialog(QDialog):
         buttons.addWidget(self.btn_connect)
 
         lay = QVBoxLayout(self)
-        lay.addWidget(title)
+        lay.addLayout(head)
         lay.addSpacing(6)
         lay.addLayout(form)
         lay.addWidget(self.btn_adv)
@@ -619,15 +629,54 @@ class ConnectDialog(QDialog):
         adv_open = s.value("adv_open", False, type=bool)
         self.btn_adv.setChecked(adv_open)
         self._toggle_adv(adv_open)
+        if state:
+            self._restore(state)
         self.setMinimumWidth(500)
         (self.ed_pass if self.ed_host.text() and not self.ed_pass.text() else self.ed_host).setFocus()
+
+    def state(self) -> dict:
+        """Rozpracované údaje – přenesou se do dialogu v jiném jazyce."""
+        return {
+            "host": self.ed_host.text(), "user": self.ed_user.text(), "password": self.ed_pass.text(),
+            "remember": self.cb_remember.isChecked(), "range_idx": self.cmb_range.currentIndex(),
+            "range_lo": self.sp_lo.value(), "range_hi": self.sp_hi.value(),
+            "scheme_idx": self.cmb_scheme.currentIndex(), "web_port": self.sp_webport.value(),
+            "av_port": self.sp_avport.value(), "start_timeout": self.sp_timeout.value(),
+            "skip_login": self.cb_skip.isChecked(), "record": self.cb_record.isChecked(),
+            "record_dir": self.ed_recdir.text(), "debug_log": self.cb_debug.isChecked(),
+            "adv_open": self.btn_adv.isChecked(),
+        }
+
+    def _restore(self, st: dict) -> None:
+        self.ed_host.setText(st["host"])
+        self.ed_user.setText(st["user"])
+        self.ed_pass.setText(st["password"])
+        self.cb_remember.setChecked(st["remember"])
+        self.cmb_range.setCurrentIndex(st["range_idx"])
+        self._updating = True
+        self.sp_lo.setValue(st["range_lo"])
+        self.sp_hi.setValue(st["range_hi"])
+        self._updating = False
+        self.cmb_scheme.setCurrentIndex(st["scheme_idx"])
+        self.sp_webport.setValue(st["web_port"])
+        self.sp_avport.setValue(st["av_port"])
+        self.sp_timeout.setValue(st["start_timeout"])
+        self.cb_skip.setChecked(st["skip_login"])
+        self.cb_record.setChecked(st["record"])
+        self.ed_recdir.setText(st["record_dir"])
+        self.cb_debug.setChecked(st["debug_log"])
+        self.btn_adv.setChecked(st["adv_open"])
+
+    def _language_changed(self, idx: int):
+        self.kind, self.arg = "language", self.cmb_lang.itemData(idx)
+        self.accept()
 
     def _preset_changed(self, idx: int):
         _, lo, hi = RANGE_PRESETS[idx]
         whole = lo is None
         self.sp_lo.setEnabled(not whole)
         self.sp_hi.setEnabled(not whole)
-        self.custom_row.setToolTip("Rozsah se zjistí ze zařízení (min. – max.)" if whole else "")
+        self.custom_row.setToolTip(tr("The range is read from the device (min. – max.)") if whole else "")
         if lo not in (None, -1):
             self._updating = True
             self.sp_lo.setValue(lo)
@@ -644,7 +693,7 @@ class ConnectDialog(QDialog):
         self.adjustSize()
 
     def _browse_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Složka pro záznamy", self.ed_recdir.text())
+        d = QFileDialog.getExistingDirectory(self, tr("Recordings folder"), self.ed_recdir.text())
         if d:
             self.ed_recdir.setText(d)
 
@@ -661,14 +710,14 @@ class ConnectDialog(QDialog):
     def _connect(self):
         host, port, scheme = parse_host(self.ed_host.text())
         if not host:
-            QMessageBox.warning(self, "AirViewer", "Zadej IP adresu nebo jméno zařízení.")
+            QMessageBox.warning(self, "AirViewer", tr("Enter the IP address or name of the device."))
             self.ed_host.setFocus()
             return
         _, lo, hi = RANGE_PRESETS[self.cmb_range.currentIndex()]
         if lo is not None:
             lo, hi = self.sp_lo.value(), self.sp_hi.value()
             if hi - lo < 1:
-                QMessageBox.warning(self, "AirViewer", "Konec rozsahu musí být větší než začátek.")
+                QMessageBox.warning(self, "AirViewer", tr("The end of the range must be greater than the start."))
                 return
         rng = None if lo is None else (float(lo), float(hi))
         scheme_idx = self.cmb_scheme.currentIndex()
@@ -715,17 +764,17 @@ class ConnectDialog(QDialog):
 class LogDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Log komunikace – AirViewer")
+        self.setWindowTitle(tr("Communication log – AirViewer"))
         self.resize(820, 420)
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
         self.text.setMaximumBlockCount(5000)
         self.text.setFont(QFont("Consolas", 9))
-        btn_copy = QPushButton("Kopírovat vše")
+        btn_copy = QPushButton(tr("Copy all"))
         btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
-        btn_clear = QPushButton("Vymazat")
+        btn_clear = QPushButton(tr("Clear"))
         btn_clear.clicked.connect(self.text.clear)
-        btn_close = QPushButton("Zavřít")
+        btn_close = QPushButton(tr("Close"))
         btn_close.clicked.connect(self.hide)
         row = QHBoxLayout()
         row.addWidget(btn_copy)
@@ -755,9 +804,11 @@ QSplitter::handle {{ background:#5a5a5a; }}
 
 
 class MainWindow(QMainWindow):
+    current: MainWindow | None = None     # okno se při změně jazyka nahradí novým
+
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("AirViewer – spektrální analyzátor airView")
+        self.setWindowTitle(tr("AirViewer – airView spectrum analyzer"))
         self.setWindowIcon(make_icon())
         self.resize(1280, 900)
         self.setStyleSheet(STYLE)
@@ -781,6 +832,7 @@ class MainWindow(QMainWindow):
         self._ch_freqs = self._ch_nums = None
         self.frame_times: deque[float] = deque(maxlen=40)
         self.dirty = False
+        self._had_error = False
         self.log_dialog = LogDialog(self)
 
         self._build_ui()
@@ -810,9 +862,9 @@ class MainWindow(QMainWindow):
         bar.setObjectName("infobar")
         h = QHBoxLayout(bar)
         h.setContentsMargins(8, 3, 6, 3)
-        self.lbl_device = QLabel("Zařízení: nepřipojeno")
-        self.lbl_frames = QLabel("Snímků: 0")
-        self.lbl_fps = QLabel("FPS: 0,0")
+        self.lbl_device = QLabel(tr("Device: not connected"))
+        self.lbl_frames = QLabel(tr("Frames: {n}", n=0))
+        self.lbl_fps = QLabel(f"FPS: {fmt_num(0, 1)}")
         for i, w in enumerate((self.lbl_device, self.lbl_frames, self.lbl_fps)):
             if i:
                 sep = QFrame()
@@ -830,7 +882,7 @@ class MainWindow(QMainWindow):
         rl = QHBoxLayout(self.range_box)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(4)
-        rl.addWidget(QLabel("Rozsah od"))
+        rl.addWidget(QLabel(tr("Range from")))
         self.sp_from = RangeSpin()
         self.sp_to = RangeSpin()
         for sp in (self.sp_from, self.sp_to):
@@ -843,15 +895,15 @@ class MainWindow(QMainWindow):
         self.sp_from.setValue(4920)
         self.sp_to.setValue(6100)
         rl.addWidget(self.sp_from)
-        rl.addWidget(QLabel("do"))
+        rl.addWidget(QLabel(tr("to")))
         rl.addWidget(self.sp_to)
-        self.btn_apply = QPushButton("Použít")
-        self.btn_apply.setToolTip("Přepne skenování na zadaný rozsah (Enter v poli rozsahu)")
+        self.btn_apply = QPushButton(tr("Apply"))
+        self.btn_apply.setToolTip(tr("Switches scanning to the entered range (Enter in the range field)"))
         self.btn_apply.clicked.connect(lambda: self.apply_range())
         rl.addWidget(self.btn_apply)
         self.menu_presets = QMenu(self)
         btn_presets = QToolButton()
-        btn_presets.setText("Předvolby")
+        btn_presets.setText(tr("Presets"))
         btn_presets.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         btn_presets.setMenu(self.menu_presets)
         rl.addWidget(btn_presets)
@@ -860,22 +912,22 @@ class MainWindow(QMainWindow):
         h.addWidget(self.range_box)
 
         h.addStretch(1)
-        self.btn_reset = QPushButton("Vymazat data")
-        self.btn_reset.setToolTip("Vynuluje waterfall, histogram, průměr i maximum")
+        self.btn_reset = QPushButton(tr("Clear data"))
+        self.btn_reset.setToolTip(tr("Clears the waterfall, histogram, average and maximum"))
         self.btn_reset.clicked.connect(self.reset_data)
         h.addWidget(self.btn_reset)
         v.addWidget(bar)
 
         # Waterfall
-        self.pw_wf = make_plot("Uplynulý čas (min)", 28)
+        self.pw_wf = make_plot(tr("Elapsed time (min)"), 28)
         self.img_wf = pg.ImageItem(autoDownsample=True)
         self.pw_wf.addItem(self.img_wf)
         # Waveform (histogram)
-        self.pw_hist = make_plot("Úroveň (dBm)", 34)
+        self.pw_hist = make_plot(tr("Level (dBm)"), 34)
         self.img_hist = pg.ImageItem()
         self.pw_hist.addItem(self.img_hist)
         # Real-time
-        self.pw_rt = make_plot("Úroveň (dBm)", 34)
+        self.pw_rt = make_plot(tr("Level (dBm)"), 34)
         self.c_chan = pg.PlotDataItem(pen=None, fillLevel=PMIN, brush=pg.mkBrush(COL_CHANNELS))
         self.c_avg = pg.PlotDataItem(pen=pg.mkPen(COL_AVERAGE, width=1), fillLevel=PMIN,
                                      brush=pg.mkBrush(COL_AVERAGE))
@@ -906,10 +958,10 @@ class MainWindow(QMainWindow):
             pw.scene().sigMouseMoved.connect(functools.partial(self._on_mouse, key))
             pw.scene().sigMouseClicked.connect(self._on_click)
 
-        self.scale_power = ColorScale("Výkon (dBm):", POWER_LUT, *POWER_LEVELS)
-        self.scale_hits = ColorScale("Počet zásahů:", HITS_LUT, 0, 10, integer=True)
-        self.legend_rt = SeriesLegend([("line", COL_CURRENT, "Aktuální"), ("box", COL_AVERAGE, "Průměr"),
-                                       ("line", COL_MAXIMUM, "Maximum"), ("box", COL_CHANNELS, "Kanály")])
+        self.scale_power = ColorScale(tr("Power (dBm):"), POWER_LUT, *POWER_LEVELS)
+        self.scale_hits = ColorScale(tr("Hit count:"), HITS_LUT, 0, 10, integer=True)
+        self.legend_rt = SeriesLegend([("line", COL_CURRENT, tr("Current")), ("box", COL_AVERAGE, tr("Average")),
+                                       ("line", COL_MAXIMUM, "Maximum"), ("box", COL_CHANNELS, tr("Channels"))])
         self.legend_rt.toggled.connect(lambda i, on: self.series[i].setVisible(on))
 
         self.panels = [
@@ -928,38 +980,46 @@ class MainWindow(QMainWindow):
 
         self.lbl_hover = QLabel("")
         self.statusBar().addPermanentWidget(self.lbl_hover)
-        self.statusBar().showMessage("Nepřipojeno")
+        self.statusBar().showMessage(tr("Not connected"))
 
     def _build_menu(self):
         mb = self.menuBar()
-        m_file = mb.addMenu("&Soubor")
-        self._act(m_file, "&Připojit…", self.open_connect_dialog, "Ctrl+N")
-        self._act(m_file, "Připojit &znovu", self.reconnect, "F5")
-        self._act(m_file, "&Odpojit", self.disconnect_source, "Ctrl+D")
+        m_file = mb.addMenu(tr("&File"))
+        self._act(m_file, tr("&Connect…"), lambda: self.open_connect_dialog(), "Ctrl+N")
+        self._act(m_file, tr("&Reconnect"), self.reconnect, "F5")
+        self._act(m_file, tr("&Disconnect"), self.disconnect_source, "Ctrl+D")
         m_file.addSeparator()
-        self._act(m_file, "&Demo (simulovaná data)", lambda: self.start("demo", None))
-        self._act(m_file, "Přehrát &záznam…", self._menu_replay, "Ctrl+O")
-        self._act(m_file, "Otevřít složku s &ladicími logy", self.open_log_dir)
+        self._act(m_file, tr("D&emo (simulated data)"), lambda: self.start("demo", None))
+        self._act(m_file, tr("&Play recording…"), self._menu_replay, "Ctrl+O")
+        self._act(m_file, tr("Open debug &log folder"), self.open_log_dir)
         m_file.addSeparator()
-        self._act(m_file, "&Uložit obrázek…", self.save_png_dialog, "Ctrl+S")
+        self._act(m_file, tr("&Save image…"), self.save_png_dialog, "Ctrl+S")
         m_file.addSeparator()
-        self._act(m_file, "&Konec", self.close, "Ctrl+Q")
+        self._act(m_file, tr("E&xit"), self.close, "Ctrl+Q")
 
-        m_view = mb.addMenu("&Zobrazení")
+        m_view = mb.addMenu(tr("&View"))
         for panel in self.panels:
             title = panel.findChild(QLabel, "panelTitle").text()
             act = QAction(title, self, checkable=True, checked=True)
             act.toggled.connect(panel.setVisible)
             m_view.addAction(act)
         m_view.addSeparator()
-        self._act(m_view, "&Obnovit přiblížení", self.reset_zoom, "Ctrl+0")
-        self._act(m_view, "&Vymazat data", self.reset_data, "Ctrl+R")
+        self._act(m_view, tr("&Reset zoom"), self.reset_zoom, "Ctrl+0")
+        self._act(m_view, tr("&Clear data"), self.reset_data, "Ctrl+R")
         m_view.addSeparator()
-        self._act(m_view, "&Log komunikace…", self.show_log, "Ctrl+L")
+        self._act(m_view, tr("Communication &log…"), self.show_log, "Ctrl+L")
+        m_view.addSeparator()
+        m_lang = m_view.addMenu(tr("&Language"))
+        group = QActionGroup(self)
+        for code, name in i18n.LANGUAGES.items():
+            act = QAction(name, self, checkable=True, checked=code == i18n.language())
+            act.triggered.connect(lambda _=False, c=code: self.change_language(c))
+            group.addAction(act)
+            m_lang.addAction(act)
 
-        m_help = mb.addMenu("&Nápověda")
-        self._act(m_help, "&Ovládání", self._help)
-        self._act(m_help, "&O aplikaci", self._about)
+        m_help = mb.addMenu(tr("&Help"))
+        self._act(m_help, tr("&Controls"), self._help)
+        self._act(m_help, tr("&About"), self._about)
 
     def _act(self, menu, text, slot, shortcut=None):
         act = QAction(text, self)
@@ -970,12 +1030,46 @@ class MainWindow(QMainWindow):
         return act
 
     # ------------------------------------------------------------ zdroje
-    def open_connect_dialog(self) -> bool:
-        dlg = ConnectDialog(self)
+    def open_connect_dialog(self, state: dict | None = None, startup: bool = False) -> bool:
+        """Při startu aplikace (`startup`) zavře zrušení dialogu celé okno."""
+        dlg = ConnectDialog(self, state)
         if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.kind:
+            if startup:
+                self.close()
             return False
+        if dlg.kind == "language":
+            self.change_language(dlg.arg, dialog_state=dlg.state(), startup=startup)
+            return True
         self.start(dlg.kind, dlg.arg)
         return True
+
+    def change_language(self, code: str, dialog_state: dict | None = None, startup: bool = False):
+        """Uloží jazyk a nahradí okno novým, postaveným už v novém jazyce.
+
+        Běžící připojení se naváže znovu (airView na zařízení mezitím běží dál),
+        rozpracovaný dialog připojení se otevře znovu se stejnými údaji."""
+        if code == i18n.language() and dialog_state is None:
+            return
+        i18n.set_language(code)
+        QSettings("AirViewer", "AirViewer").setValue("language", i18n.language())
+        conn = self.last_conn if self.source else None
+        log_visible = self.log_dialog.isVisible()
+        self.stop_source()
+        self._save_window_state()
+        win = MainWindow()
+        win.last_conn = self.last_conn
+        win.log_dialog.text.setPlainText(self.log_dialog.text.toPlainText())
+        win.show()
+        MainWindow.current = win
+        self.close()
+        # smazat až po doběhnutí vlákna starého zdroje (signály jdou přes jeho Bridge)
+        QTimer.singleShot(5000, lambda w=self: w.deleteLater())
+        if conn:
+            win.start(*conn)
+        if log_visible:
+            win.show_log()
+        if dialog_state is not None:
+            QTimer.singleShot(0, lambda: win.open_connect_dialog(dialog_state, startup))
 
     def _menu_replay(self):
         res = ask_replay(self)
@@ -994,8 +1088,9 @@ class MainWindow(QMainWindow):
         sink = BridgeSink(self.bridge, self.gen)
         self.last_conn = (kind, arg)
         self.range_mhz = None
+        self._had_error = False
         self.reset_data()
-        self.lbl_device.setText("Zařízení: …")
+        self.lbl_device.setText(tr("Device: …"))
         if kind == "live":
             cfg: LiveConfig = arg
             stem = f"{re.sub(r'[^0-9A-Za-z.-]', '_', cfg.host)}-{_dt.datetime.now():%Y%m%d-%H%M%S}"
@@ -1009,13 +1104,13 @@ class MainWindow(QMainWindow):
                     path = os.path.join(folder, f"{prefix}-{stem}.{ext}")
                     open(path, "a").close()
                 except OSError as exc:
-                    notes.append(f"Soubor ve složce {folder} nelze vytvořit: {exc}")
+                    notes.append(tr("Cannot create a file in folder {folder}: {exc}", folder=folder, exc=exc))
                     path = ""
                 cfg = dataclasses.replace(cfg, **{field: path})
             src = LiveSource(sink, cfg)
-            self.log_dialog.append(f"=== Připojuji k {cfg.host} ===")
+            self.log_dialog.append(tr("=== Connecting to {host} ===", host=cfg.host))
             if cfg.debug_path:
-                self.log_dialog.append(f"Ladicí log (vše od zařízení): {cfg.debug_path}")
+                self.log_dialog.append(tr("Debug log (everything from the device): {path}", path=cfg.debug_path))
             for note in notes:
                 self.log_dialog.append(note)
         elif kind == "demo":
@@ -1024,7 +1119,7 @@ class MainWindow(QMainWindow):
         else:
             path, speed = arg
             src = ReplaySource(sink, path, speed)
-            self.log_dialog.append(f"=== Přehrávám {path} ===")
+            self.log_dialog.append(tr("=== Playing {path} ===", path=path))
         self.devcfg = {}
         self._ch_freqs = self._ch_nums = None
         self.model.nodata = NODATA
@@ -1044,8 +1139,8 @@ class MainWindow(QMainWindow):
     def disconnect_source(self):
         if self.source:
             self.stop_source()
-            self.statusBar().showMessage("Odpojeno")
-            self.log_dialog.append("Odpojeno uživatelem")
+            self.statusBar().showMessage(tr("Disconnected"))
+            self.log_dialog.append(tr("Disconnected by user"))
 
     # ------------------------------------------------------------ signály
     def _on_status(self, gen, text):
@@ -1054,7 +1149,7 @@ class MainWindow(QMainWindow):
 
     def _on_device(self, gen, text):
         if gen == self.gen:
-            self.lbl_device.setText(f"Zařízení: {text}")
+            self.lbl_device.setText(tr("Device: {text}", text=text))
             self.setWindowTitle(f"AirViewer – {text}")
 
     def _on_range(self, gen, lo, hi):
@@ -1066,7 +1161,7 @@ class MainWindow(QMainWindow):
         if self.range_mhz is not None:
             self.reset_data()
         self.range_mhz = rng
-        self.log_dialog.append(f"Rozsah skenování: {fmt_num(rng[0], 1)} – {fmt_num(rng[1], 1)} MHz")
+        self.log_dialog.append(tr("Scan range: {lo} – {hi} MHz", lo=fmt_num(rng[0], 1), hi=fmt_num(rng[1], 1)))
         for pw in self.plots.values():
             pw.getPlotItem().getViewBox().setLimits(xMin=rng[0], xMax=rng[1], minXRange=1.0)
         self._set_x_range(*rng)
@@ -1101,7 +1196,7 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _=False, a=lo, b=hi: self.apply_range(a, b))
 
         if "min_mhz" in cfg:
-            add(f"Celý rozsah zařízení ({cfg['min_mhz']:.0f}–{cfg['max_mhz']:.0f} MHz)",
+            add(tr("Full device range ({lo}–{hi} MHz)", lo=f"{cfg['min_mhz']:.0f}", hi=f"{cfg['max_mhz']:.0f}"),
                 cfg["min_mhz"], cfg["max_mhz"])
             menu.addSeparator()
         bands = cfg.get("bands")
@@ -1118,21 +1213,21 @@ class MainWindow(QMainWindow):
         else:
             for label, lo, hi in RANGE_PRESETS:
                 if lo not in (None, -1):
-                    add(label, lo, hi)
+                    add(tr(label), lo, hi)
 
     def apply_range(self, lo: float | None = None, hi: float | None = None):
         if lo is None:
             lo, hi = self.sp_from.value(), self.sp_to.value()
         if hi - lo < 1:
-            QMessageBox.warning(self, "AirViewer", "Konec rozsahu musí být větší než začátek.")
+            QMessageBox.warning(self, "AirViewer", tr("The end of the range must be greater than the start."))
             return
         src = self.source
         if not src or not src.supports_range:
             return
         self._set_range_fields(lo, hi)
         src.request_range(lo, hi)
-        self.statusBar().showMessage(f"Měním rozsah na {fmt_num(lo)}–{fmt_num(hi)} MHz…")
-        self.log_dialog.append(f"Požadavek na rozsah {lo:g}–{hi:g} MHz")
+        self.statusBar().showMessage(tr("Changing range to {lo}–{hi} MHz…", lo=fmt_num(lo), hi=fmt_num(hi)))
+        self.log_dialog.append(tr("Range request {lo}–{hi} MHz", lo=f"{lo:g}", hi=f"{hi:g}"))
         # zapamatovat pro další připojení (dialog i F5)
         st = QSettings("AirViewer", "AirViewer")
         st.setValue("range_idx", CUSTOM_RANGE_IDX)
@@ -1163,12 +1258,13 @@ class MainWindow(QMainWindow):
     def _on_error(self, gen, text):
         if gen != self.gen:
             return
-        self.statusBar().showMessage("Chyba: " + text.splitlines()[0])
-        self.log_dialog.append("CHYBA: " + text)
-        box = QMessageBox(QMessageBox.Icon.Critical, "AirViewer – chyba", text, parent=self)
-        btn_log = box.addButton("Zobrazit log", QMessageBox.ButtonRole.ActionRole)
-        btn_retry = box.addButton("Připojit…", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Zavřít", QMessageBox.ButtonRole.RejectRole)
+        self._had_error = True
+        self.statusBar().showMessage(tr("Error: {msg}", msg=text.splitlines()[0]))
+        self.log_dialog.append(tr("ERROR: {msg}", msg=text))
+        box = QMessageBox(QMessageBox.Icon.Critical, tr("AirViewer – error"), text, parent=self)
+        btn_log = box.addButton(tr("Show log"), QMessageBox.ButtonRole.ActionRole)
+        btn_retry = box.addButton(tr("Connect…"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(tr("Close"), QMessageBox.ButtonRole.RejectRole)
         box.exec()
         if box.clickedButton() is btn_log:
             self.show_log()
@@ -1179,8 +1275,9 @@ class MainWindow(QMainWindow):
         if gen == self.gen:
             self.source = None
             self.range_box.setEnabled(False)
-            if not self.statusBar().currentMessage().startswith(("Chyba", "Přehrávání dokončeno")):
-                self.statusBar().showMessage("Odpojeno")
+            # po chybě a po dokončeném přehrávání zůstane poslední zpráva
+            if not self._had_error and not (self.last_conn and self.last_conn[0] == "replay"):
+                self.statusBar().showMessage(tr("Disconnected"))
 
     # ------------------------------------------------------------ kreslení
     def _set_x_range(self, f0, f1):
@@ -1198,7 +1295,7 @@ class MainWindow(QMainWindow):
         for c in self.series:
             c.setData([], [])
         self.scale_hits.set_range(0, 10)
-        self.lbl_frames.setText("Snímků: 0")
+        self.lbl_frames.setText(tr("Frames: {n}", n=0))
         self.dirty = False
 
     def _render(self):
@@ -1230,7 +1327,7 @@ class MainWindow(QMainWindow):
         self.c_avg.setData(x, m.avg)
         self.c_max.setData(x, m.maxv)
         self.c_chan.setData(*self._channel_bars(x, m.avg))
-        self.lbl_frames.setText(f"Snímků: {m.count}")
+        self.lbl_frames.setText(tr("Frames: {n}", n=m.count))
 
     def _channel_bars(self, x, avg):
         centers, cw = channel_grid(*self.range_mhz)
@@ -1270,18 +1367,19 @@ class MainWindow(QMainWindow):
         parts = [f"{fmt_num(fx, 1)} MHz"]
         ch = self._channel_at(fx)
         if ch is not None:
-            parts[0] += f" (kanál {ch})"
+            parts[0] += tr(" (channel {ch})", ch=ch)
         m = self.model
         f0, f1 = self.range_mhz
         if m.n and f0 <= fx < f1:
             i = min(int((fx - f0) / (f1 - f0) * m.n), m.n - 1)
-            parts.append(f"aktuální {m.current[i]:.0f} / průměr {fmt_num(m.avg[i], 1)} / max {m.maxv[i]:.0f} dBm")
+            parts.append(tr("current {cur} / average {avg} / max {mx} dBm",
+                             cur=f"{m.current[i]:.0f}", avg=fmt_num(m.avg[i], 1), mx=f"{m.maxv[i]:.0f}"))
             if key == "hist" and PMIN <= fy < PMAX:
-                parts.append(f"{fy:.0f} dBm: {m.hist[int(fy - PMIN), i]} zásahů")
+                parts.append(tr("{lvl} dBm: {n} hits", lvl=f"{fy:.0f}", n=m.hist[int(fy - PMIN), i]))
         if key == "wf":
-            parts.append(f"čas {fmt_num(max(fy, 0), 2)} min")
+            parts.append(tr("time {t} min", t=fmt_num(max(fy, 0), 2)))
         elif key == "rt":
-            parts.append(f"kurzor {fy:.0f} dBm")
+            parts.append(tr("cursor {lvl} dBm", lvl=f"{fy:.0f}"))
         self.lbl_hover.setText("   |   ".join(parts))
 
     def _on_click(self, ev):
@@ -1304,61 +1402,69 @@ class MainWindow(QMainWindow):
     def save_png_dialog(self):
         docs = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
         name = os.path.join(docs, f"airview-{_dt.datetime.now():%Y%m%d-%H%M%S}.png")
-        path, _ = QFileDialog.getSaveFileName(self, "Uložit obrázek", name, "PNG (*.png)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save image"), name, "PNG (*.png)")
         if path and not self.save_png(path):
-            QMessageBox.warning(self, "AirViewer", "Obrázek se nepodařilo uložit.")
+            QMessageBox.warning(self, "AirViewer", tr("The image could not be saved."))
 
     def _help(self):
-        QMessageBox.information(self, "Ovládání", (
-            "Kolečko myši – přiblížení frekvenční osy (všechny grafy najednou)\n"
-            "Tažení myší – posun po frekvenci\n"
-            "Dvojklik / Ctrl+0 – zobrazit celý rozsah\n"
-            "Klik na legendu Real-time View – skrýt/zobrazit křivku\n"
-            "Ctrl+R – vymazat nasbíraná data\n"
-            "Ctrl+L – log komunikace se zařízením\n"
-            "F5 – připojit znovu se stejným nastavením"))
+        QMessageBox.information(self, tr("Controls"), tr(
+            "Mouse wheel – zoom the frequency axis (all charts at once)\n"
+            "Drag – pan along the frequency axis\n"
+            "Double-click / Ctrl+0 – show the full range\n"
+            "Click the Real-time View legend – hide/show a trace\n"
+            "Ctrl+R – clear collected data\n"
+            "Ctrl+L – device communication log\n"
+            "F5 – reconnect with the same settings"))
 
     def _about(self):
-        QMessageBox.about(self, "O aplikaci", (
-            f"<b>AirViewer {__version__}</b><br>"
-            "Náhrada Java klienta Ubiquiti airView pro zařízení airMAX (airOS 5.x / 6.x).<br><br>"
-            "Protokol podle projektu <i>py-ubnt-airviewer</i> (AnyWi Technologies, BSD licence).<br>"
-            "Záznamy (.dat) jsou kompatibilní s py-ubnt-airviewer."))
+        QMessageBox.about(self, tr("About"), tr(
+            "<b>AirViewer {version}</b><br>"
+            "Replacement for the Ubiquiti airView Java client for airMAX devices (airOS 5.x / 6.x).<br><br>"
+            "Protocol based on the <i>py-ubnt-airviewer</i> project (AnyWi Technologies, BSD license).<br>"
+            "Recordings (.dat) are compatible with py-ubnt-airviewer.", version=__version__))
 
-    def closeEvent(self, ev):
-        self.stop_source()
+    def _save_window_state(self):
         st = QSettings("AirViewer", "AirViewer")
         st.setValue("geometry", self.saveGeometry())
         st.setValue("splitter", self.splitter.saveState())
+
+    def closeEvent(self, ev):
+        self.stop_source()
+        self._save_window_state()
+        self.log_dialog.hide()
         super().closeEvent(ev)
 
 
 # --------------------------------------------------------------------------- #
 def parse_args(argv):
-    ap = argparse.ArgumentParser(prog="AirViewer", description="Spektrální analyzátor UBNT airView")
-    ap.add_argument("--demo", action="store_true", help="spustit se simulovanými daty")
-    ap.add_argument("--replay", metavar="SOUBOR", help="přehrát záznam")
-    ap.add_argument("--speed", type=float, default=10.0, help="rychlost přehrávání (0 = max)")
-    ap.add_argument("--host", help="připojit se rovnou k zařízení")
+    ap = argparse.ArgumentParser(prog="AirViewer", description=tr("UBNT airView spectrum analyzer"))
+    ap.add_argument("--demo", action="store_true", help=tr("run with simulated data"))
+    ap.add_argument("--replay", metavar=tr("FILE"), help=tr("play back a recording"))
+    ap.add_argument("--speed", type=float, default=10.0, help=tr("playback speed (0 = max)"))
+    ap.add_argument("--host", help=tr("connect directly to the device"))
     ap.add_argument("--user", default="ubnt")
     ap.add_argument("--password", default="ubnt")
     ap.add_argument("--scheme", default="auto", choices=["auto", "https", "http"])
     ap.add_argument("--web-port", type=int, default=0)
     ap.add_argument("--airview-port", type=int, default=18888)
-    ap.add_argument("--range", metavar="OD-DO", help="rozsah v MHz, např. 5150-5875")
-    ap.add_argument("--record", metavar="SLOŽKA", default="", help="nahrávat data do složky")
-    ap.add_argument("--no-debug-log", action="store_true", help="neukládat ladicí log")
+    ap.add_argument("--range", metavar=tr("FROM-TO"), help=tr("range in MHz, e.g. 5150-5875"))
+    ap.add_argument("--record", metavar=tr("FOLDER"), default="", help=tr("record data to folder"))
+    ap.add_argument("--no-debug-log", action="store_true", help=tr("do not save the debug log"))
+    ap.add_argument("--lang", choices=list(i18n.LANGUAGES), help=tr("user interface language"))
     ap.add_argument("--screenshot", metavar="PNG", help=argparse.SUPPRESS)
     ap.add_argument("--quit-after", type=float, default=0, help=argparse.SUPPRESS)
     return ap.parse_args(argv)
 
 
 def main(argv=None) -> int:
+    i18n.set_language(QSettings("AirViewer", "AirViewer").value("language", i18n.DEFAULT_LANGUAGE))
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.lang:
+        i18n.set_language(args.lang)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("AirViewer")
     app.setWindowIcon(make_icon())
-    win = MainWindow()
+    win = MainWindow.current = MainWindow()
     win.show()
 
     if args.demo:
@@ -1375,11 +1481,13 @@ def main(argv=None) -> int:
                                      airview_port=args.airview_port, range_mhz=rng,
                                      record_path=args.record,
                                      debug_path="" if args.no_debug_log else default_log_dir()))
-    elif not win.open_connect_dialog():
+    elif not win.open_connect_dialog(startup=True):
         return 0
+    del win                                # při změně jazyka se okno nahradí
 
     if args.quit_after:
         def finish():
+            win = MainWindow.current
             if args.screenshot:
                 win.save_png(args.screenshot)
             win.close()

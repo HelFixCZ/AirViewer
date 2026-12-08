@@ -4,8 +4,8 @@ Spectrum analyzer for **Ubiquiti airMAX M** devices (airOS 5.x / 6.x) – a repl
 Ubiquiti's original Java **airView** client. A single `AirViewer.exe` for Windows, no Java
 required: enter the IP address and credentials and the charts start running.
 
-> **Note:** the user interface is in Czech. UI labels below are given in Czech with an English
-> translation. The protocol notes may be useful on their own.
+The user interface is in **English** by default and can be switched to **Czech** (*Language* in
+the login dialog, or *View → Language*). The protocol notes may be useful on their own.
 
 ![AirViewer – Waterfall, Waveform and Real-time View](docs/screenshot.png)
 
@@ -22,6 +22,7 @@ required: enter the IP address and credentials and the charts start running.
 - Recording and playback (format compatible with
   [py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer)), demo mode without a device.
 - Debug log of all communication with the device (password excluded).
+- English and Czech user interface, switchable at any time.
 
 ## Supported devices
 
@@ -37,15 +38,15 @@ use this protocol.
    [build it yourself](#building-from-source). Windows 10/11, 64-bit.
    The EXE is not signed, so Windows SmartScreen may block it on first launch
    (*More info → Run anyway*).
-2. Enter the device IP address, user name and password and click **Připojit** (Connect).
+2. Enter the device IP address, user name and password and click **Connect**.
 3. The app logs in to the device web interface, starts airView and begins drawing.
 
 > **Warning:** while scanning, the device **interrupts all wireless traffic** (just like the
 > original airView). Connect via cable or from the LAN side, not over the radio you are scanning.
 > Once the client disconnects, the device returns to its original mode on its own.
 
-*Zapamatovat heslo* (Remember password) stores the password **unencrypted** in the Windows
-registry (`HKCU\Software\AirViewer`).
+*Remember password* stores the password **unencrypted** in the Windows registry
+(`HKCU\Software\AirViewer`).
 
 ### Controls
 
@@ -61,15 +62,20 @@ registry (`HKCU\Software\AirViewer`).
 | `Ctrl+O` | play back a recording |
 | `Ctrl+L` | communication log |
 
-Individual charts can be hidden in the *Zobrazení* (View) menu.
+Individual charts can be hidden in the *View* menu.
+
+### Language
+
+English is the default. Switch to Czech (or back) with the *Language* box in the top right corner
+of the login dialog, or with *View → Language* in the main window. The window is rebuilt in the
+new language right away; a running connection is re-established automatically. The choice is
+stored in the registry; `--lang en|cs` on the command line overrides it for one run.
 
 ### Frequency range
 
-- In the login dialog: *Celý rozsah zařízení* (full device range), a preset, or a custom
-  **Od / Do** (From / To) in MHz.
-- While running, in the top bar: **Rozsah od … do …** (Range from … to …) → *Použít* (Apply),
-  or press Enter. The **Předvolby** (Presets) button offers the bands sent by the device
-  (U-NII-1/2/2e/3, 100 MHz segments…).
+- In the login dialog: *Full device range*, a preset, or a custom **From / To** in MHz.
+- While running, in the top bar: **Range from … to …** → *Apply*, or press Enter. The
+  **Presets** button offers the bands sent by the device (U-NII-1/2/2e/3, 100 MHz segments…).
 - The device sweeps the full band (on a Rocket M5: 4920–6100 MHz, 3776 points at 312.5 kHz)
   in roughly 1 s; the first frame after starting may take longer. A narrower range means
   faster updates.
@@ -84,7 +90,7 @@ Individual charts can be hidden in the *Zobrazení* (View) menu.
 - **airView is already running on the device – don't log in via web** – only connects to an
   already running airView server.
 - **Record data to folder** – saves a `.dat` recording; play it back via
-  *Soubor → Přehrát záznam* (File → Play recording).
+  *File → Play recording*.
 - **Save debug log** – see below (enabled by default).
 
 ### Command line
@@ -92,7 +98,7 @@ Individual charts can be hidden in the *Zobrazení* (View) menu.
 ```text
 AirViewer.exe [--host IP] [--user ubnt] [--password PASSWORD] [--range 5150-5875]
               [--scheme auto|https|http] [--web-port N] [--airview-port 18888]
-              [--record FOLDER] [--no-debug-log]
+              [--record FOLDER] [--no-debug-log] [--lang en|cs]
 AirViewer.exe --demo
 AirViewer.exe --replay recording.dat [--speed 10]
 ```
@@ -103,7 +109,7 @@ in the process list – prefer entering it in the dialog.
 ### Debug log
 
 Each connection is logged to `Documents\AirViewer\logs\airviewer-<IP>-<date>.log`
-(*Soubor → Otevřít složku s ladicími logy* / File → Open debug log folder). With
+(*File → Open debug log folder*). With
 millisecond timestamps it contains the HTTP steps (password excluded), TCP connections and every
 command and device response, including full frames. A repeated identical frame is logged in
 abbreviated form; above 200 MB only summaries are written. `PACE` and `STAT` lines show the
@@ -112,11 +118,10 @@ the device's IP and MAC address.
 
 ## Troubleshooting
 
-- **Stuck on "Čekám, až zařízení spustí airView…" (Waiting for the device to start airView…)
-  after connecting** – after airView is switched on, the device reconfigures the radio and can be
+- **Stuck on "Waiting for the device to start airView…" after connecting** – after airView is switched on, the device reconfigures the radio and can be
   completely unreachable for tens of seconds. AirViewer waits up to 90 s and logs whether the
   device at least responds via the web interface.
-- **"airView server neodpovídá" (airView server not responding)** – if the device web interface
+- **"airView server … still not responding"** – if the device web interface
   shows *Wireless Mode: Spectrum Analyzer*, press `F5`; AirViewer connects directly without
   switching the radio again.
 - **Occasional short dropout (~7 s), then data continues** – the Rocket M5 sometimes stops
