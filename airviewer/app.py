@@ -38,6 +38,8 @@ CUSTOM_RANGE_IDX = next(i for i, p in enumerate(RANGE_PRESETS) if p[1] == -1)
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
 
 PMIN, PMAX = -130.0, -10.0           # rozsah osy dBm (waveform / real-time)
+BUSY_DB = 10.0                       # vzorek o tolik nad šumem = kanál „vytížený“
+CHANNEL_HALF_MHZ = 10.0              # statistika kanálu z okna ±10 MHz (20MHz spoj)
 POWER_LEVELS = (-120.0, -20.0)       # barevná škála waterfallu
 PANEL_BG = "#262626"
 HEADER_BG = "#353535"
@@ -65,7 +67,19 @@ HITS_LUT[0] = (0, 0, 0)
 COL_CURRENT = QColor(255, 235, 0)
 COL_AVERAGE = QColor(0, 190, 0)
 COL_MAXIMUM = QColor(40, 60, 255)
-COL_CHANNELS = QColor(70, 110, 115)
+COL_CHANNELS = QColor(40, 115, 130)
+OCC_MAX = 0.4                        # vytížení, při kterém je políčko kanálu úplně červené
+OCC_LUT = _lut([
+    (0.00, (40, 115, 130)), (0.12, (70, 140, 110)), (0.30, (190, 175, 35)), (0.60, (225, 115, 30)),
+    (1.00, (200, 35, 35)),
+])
+
+
+def occ_color(occ: float | None) -> QColor:
+    if occ is None:
+        return QColor(70, 78, 82)
+    r, g, b = OCC_LUT[min(255, int(occ / OCC_MAX * 255))]
+    return QColor(int(r), int(g), int(b))
 
 
 def nice_step(raw: float, integer: bool = False) -> float:
@@ -106,14 +120,52 @@ def channel_of(f_mhz: float) -> int | None:
     return int(round(ch)) if abs(ch - round(ch)) <= 0.3 else None
 
 
-def channel_grid(f0: float, f1: float) -> tuple[list[float], float]:
-    """Středy 20MHz kanálů pro překryv „Kanály“."""
-    if 2300 <= f0 < 2600:
-        return [c for c in (2412, 2437, 2462, 2484) if f0 <= c - 10 and c + 10 <= f1], 20.0
-    anchor = 5180.0 if f0 >= 4800 else f0 + 10
-    k0 = int(np.ceil((f0 + 10 - anchor) / 20))
-    k1 = int(np.floor((f1 - 10 - anchor) / 20))
-    return [anchor + 20 * k for k in range(k0, k1 + 1)], 20.0
+@dataclasses.dataclass
+class ChannelInfo:
+    """Kanál v pásu pod Real-time View a jeho statistika (okno ±10 MHz kolem středu)."""
+    num: int
+    center: float                      # MHz
+    box: float                         # šířka políčka v pásu, MHz
+    occ: float | None = None           # podíl vzorků nad šumem (0–1)
+    avg: float | None = None           # průměrná úroveň, dBm
+    mx: float | None = None            # maximum, dBm
+
+
+def channel_plan(f0: float, f1: float) -> list[ChannelInfo]:
+    """Kanály, jejichž políčko zasahuje do rozsahu f0–f1 MHz.
+
+    2,4 GHz: kanály 1–13 po 5 MHz a 14 na 2484 MHz. 5 GHz: 20MHz kanály 36–64, 100–144, 149–177."""
+    plan = [ChannelInfo(n, 2407.0 + 5 * n, 5.0) for n in range(1, 14)] + [ChannelInfo(14, 2484.0, 5.0)]
+    for a, b in ((36, 64), (100, 144), (149, 177)):
+        plan += [ChannelInfo(n, 5000.0 + 5 * n, 20.0) for n in range(a, b + 1, 4)]
+    return [c for c in plan if f0 < c.center + c.box / 2 and c.center - c.box / 2 < f1]
+
+
+def channel_stats(plan: list[ChannelInfo], x: np.ndarray, model: "SpectrumModel",
+                  half: float = CHANNEL_HALF_MHZ) -> ChannelInfo | None:
+    """Doplní statistiku kanálů z nasbíraných dat; vrátí nejklidnější kanál.
+
+    Počítá se z okna ±`half` MHz (šířka 20MHz spoje), kanál s méně než polovinou okna
+    v naskenovaném rozsahu zůstane bez statistiky. Nejklidnější = nejmenší vytížení,
+    při shodě nižší průměrná úroveň; kanál 14 se nedoporučuje (v Evropě nepovolený)."""
+    step = float(x[1] - x[0]) if len(x) > 1 else 1.0
+    best = None
+    for c in plan:
+        c.occ = c.avg = c.mx = None
+        a, b = np.searchsorted(x, [c.center - half, c.center + half])
+        if (b - a) * step < half:
+            continue
+        cnt = model.samples[a:b]
+        total = int(cnt.sum())
+        if total == 0:
+            continue
+        seen = cnt > 0
+        c.occ = float(model.busy[a:b].sum()) / total
+        c.avg = float(10 * np.log10(np.mean(10 ** (model.avg[a:b][seen].astype(np.float64) / 10))))
+        c.mx = float(model.maxv[a:b][seen].max())
+        if c.num != 14 and (best is None or (round(c.occ * 100), c.avg) < (round(best.occ * 100), best.avg)):
+            best = c
+    return best
 
 
 # --------------------------------------------------------------------------- #
@@ -130,6 +182,7 @@ class SpectrumModel:
         self.count = 0
         self.t_start = None
         self.current = self.avg = self.maxv = None
+        self.floor = None             # odhad šumového dna, dBm
 
     def _alloc(self, n: int) -> None:
         self.n = n
@@ -137,6 +190,8 @@ class SpectrumModel:
         self.t_start = None
         self._sum = np.zeros(n, np.float64)
         self._cnt = np.zeros(n, np.int64)
+        self.busy = np.zeros(n, np.int64)
+        self.floor = None
         self.maxv = np.full(n, -np.inf, np.float32)
         self.rows = np.zeros((self.max_rows, n), np.float32)
         self.row_ts = np.zeros(self.max_rows)
@@ -157,12 +212,22 @@ class SpectrumModel:
         self._cnt += valid
         self.avg = np.where(self._cnt > 0, self._sum / np.maximum(self._cnt, 1), self.nodata).astype(np.float32)
         np.maximum(self.maxv, vals, out=self.maxv)
+        if valid.any():
+            # šum = medián snímku; dolů hned, nahoru pomalu (plné pásmo signálů ho nezvedne)
+            med = float(np.median(vals[valid]))
+            self.floor = med if self.floor is None or med < self.floor else self.floor + 0.02 * (med - self.floor)
+            self.busy += valid & (vals > self.floor + BUSY_DB)
         self.rows[self.head] = vals
         self.row_ts[self.head] = ts
         self.head = (self.head + 1) % self.max_rows
         self.filled = min(self.filled + 1, self.max_rows)
         idx = np.clip((vals - PMIN).astype(np.int32), 0, self.hist.shape[0] - 1)
         self.hist[idx[valid], self._cols[valid]] += 1
+
+    @property
+    def samples(self) -> np.ndarray:
+        """Počet platných vzorků v každém binu."""
+        return self._cnt
 
     def waterfall(self):
         if self.filled < self.max_rows:
@@ -335,6 +400,90 @@ class SeriesLegend(QWidget):
                 self.update()
                 self.toggled.emit(i, self.visible[i])
                 return
+
+
+class ChannelStrip(pg.GraphicsObject):
+    """Pás s čísly kanálů u spodního okraje Real-time View.
+
+    Políčka mají pevnou výšku v pixelech a barvu podle vytížení kanálu (zelená = klid,
+    červená = obsazeno, šedá = málo dat); nejklidnější kanál má bílý rámeček."""
+    HEIGHT = 17
+
+    def __init__(self):
+        super().__init__()
+        self.entries: list[ChannelInfo] = []
+        self.best: ChannelInfo | None = None
+        self.setZValue(5)
+        self._font = QFont()
+        self._font.setPointSizeF(7.5)
+        self._bold = QFont(self._font)
+        self._bold.setBold(True)
+
+    def set_data(self, entries: list[ChannelInfo], best: ChannelInfo | None) -> None:
+        self.entries, self.best = entries, best
+        self.update()
+
+    def entry_at(self, f_mhz: float) -> ChannelInfo | None:
+        for c in self.entries:
+            if abs(f_mhz - c.center) <= c.box / 2:
+                return c
+        return None
+
+    def view_changed(self, *_):
+        self.prepareGeometryChange()
+        self.update()
+
+    def boundingRect(self):
+        vb = self.getViewBox()
+        return QRectF(vb.viewRect()) if vb is not None else QRectF()
+
+    def paint(self, p, *_):
+        vb = self.getViewBox()
+        if vb is None or not self.entries:
+            return
+        vr = vb.viewRect()
+        t = p.transform()
+        a, b = t.map(QPointF(vr.left(), vr.top())), t.map(QPointF(vr.right(), vr.bottom()))
+        left, right, bottom = min(a.x(), b.x()), max(a.x(), b.x()), max(a.y(), b.y())
+        top = bottom - self.HEIGHT
+
+        def px(f):
+            return t.map(QPointF(f, vr.top())).x()
+
+        p.save()
+        p.resetTransform()
+        p.setClipRect(QRectF(left, top, right - left, self.HEIGHT))
+        p.fillRect(QRectF(left, top, right - left, self.HEIGHT), QColor(18, 18, 18))
+        boxes = []
+        for c in self.entries:
+            x0, x1 = px(c.center - c.box / 2), px(c.center + c.box / 2)
+            if x1 < left or x0 > right:
+                continue
+            rect = QRectF(x0 + 0.5, top + 1, max(1.0, x1 - x0 - 1), self.HEIGHT - 2)
+            p.fillRect(rect, occ_color(c.occ))
+            if c is self.best:
+                p.setPen(QPen(QColor(255, 255, 255), 2))
+                p.drawRect(rect.adjusted(1, 1, -1, -1))
+            boxes.append((c, rect))
+        # čísla: nejdřív nejklidnější kanál, pak zleva ta, která se nepřekrývají
+        placed: list[tuple[float, float]] = []
+        order = sorted(boxes, key=lambda br: br[0] is not self.best)
+        for c, rect in order:
+            p.setFont(self._bold if c is self.best else self._font)
+            fm = p.fontMetrics()
+            text = str(c.num)
+            w = fm.horizontalAdvance(text)
+            cx = rect.center().x()
+            span = (cx - w / 2 - 3, cx + w / 2 + 3)
+            if any(span[0] < r and l < span[1] for l, r in placed):
+                continue
+            placed.append(span)
+            y = rect.center().y() + (fm.ascent() - fm.descent()) / 2
+            p.setPen(QColor(0, 0, 0, 200))
+            p.drawText(QPointF(cx - w / 2 + 1, y + 1), text)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QPointF(cx - w / 2, y), text)
+        p.restore()
 
 
 class RangeSpin(QDoubleSpinBox):
@@ -881,7 +1030,12 @@ class MainWindow(QMainWindow):
         self.lbl_device = QLabel(tr("Device: not connected"))
         self.lbl_frames = QLabel(tr("Frames: {n}", n=0))
         self.lbl_fps = QLabel(f"FPS: {fmt_num(0, 1)}")
-        for i, w in enumerate((self.lbl_device, self.lbl_frames, self.lbl_fps)):
+        self.lbl_best = QLabel(tr("Quietest channel: –"))
+        self.lbl_best.setToolTip(tr(
+            "Channel with the smallest share of time when the level within ±10 MHz of its centre\n"
+            "is more than 10 dB above the noise floor (ties: lower average level).\n"
+            "Marked with a white frame in the channel strip of the Real-time View."))
+        for i, w in enumerate((self.lbl_device, self.lbl_frames, self.lbl_fps, self.lbl_best)):
             if i:
                 sep = QFrame()
                 sep.setFrameShape(QFrame.Shape.VLine)
@@ -944,15 +1098,21 @@ class MainWindow(QMainWindow):
         self.pw_hist.addItem(self.img_hist)
         # Real-time
         self.pw_rt = make_plot(tr("Level (dBm)"), 34)
-        self.c_chan = pg.PlotDataItem(pen=None, fillLevel=PMIN, brush=pg.mkBrush(COL_CHANNELS))
         self.c_avg = pg.PlotDataItem(pen=pg.mkPen(COL_AVERAGE, width=1), fillLevel=PMIN,
                                      brush=pg.mkBrush(COL_AVERAGE))
         self.c_cur = pg.PlotDataItem(pen=pg.mkPen(COL_CURRENT, width=1))
         self.c_max = pg.PlotDataItem(pen=pg.mkPen(COL_MAXIMUM, width=1.5))
-        self.series = [self.c_cur, self.c_avg, self.c_max, self.c_chan]
-        for z, item in ((0, self.c_chan), (1, self.c_avg), (2, self.c_cur), (3, self.c_max)):
+        self.series = [self.c_cur, self.c_avg, self.c_max]
+        for z, item in ((1, self.c_avg), (2, self.c_cur), (3, self.c_max)):
             item.setZValue(z)
             self.pw_rt.addItem(item)
+        self.ch_strip = ChannelStrip()
+        self.pw_rt.addItem(self.ch_strip, ignoreBounds=True)
+        vb_rt = self.pw_rt.getPlotItem().getViewBox()
+        vb_rt.sigRangeChanged.connect(self.ch_strip.view_changed)
+        vb_rt.sigResized.connect(self.ch_strip.view_changed)
+        self._plan_range = None
+        self._plan: list[ChannelInfo] = []
 
         for pw in (self.pw_hist, self.pw_rt):
             vb = pw.getPlotItem().getViewBox()
@@ -978,7 +1138,7 @@ class MainWindow(QMainWindow):
         self.scale_hits = ColorScale(tr("Hit count:"), HITS_LUT, 0, 10, integer=True)
         self.legend_rt = SeriesLegend([("line", COL_CURRENT, tr("Current")), ("box", COL_AVERAGE, tr("Average")),
                                        ("line", COL_MAXIMUM, "Maximum"), ("box", COL_CHANNELS, tr("Channels"))])
-        self.legend_rt.toggled.connect(lambda i, on: self.series[i].setVisible(on))
+        self.legend_rt.toggled.connect(lambda i, on: (self.series + [self.ch_strip])[i].setVisible(on))
 
         self.panels = [
             Panel("Waterfall View", self.scale_power, self.pw_wf),
@@ -1310,6 +1470,8 @@ class MainWindow(QMainWindow):
         self.img_hist.clear()
         for c in self.series:
             c.setData([], [])
+        self.ch_strip.set_data([], None)
+        self.lbl_best.setText(tr("Quietest channel: –"))
         self.scale_hits.set_range(0, 10)
         self.lbl_frames.setText(tr("Frames: {n}", n=0))
         self.dirty = False
@@ -1342,22 +1504,15 @@ class MainWindow(QMainWindow):
         self.c_cur.setData(x, m.current)
         self.c_avg.setData(x, m.avg)
         self.c_max.setData(x, m.maxv)
-        self.c_chan.setData(*self._channel_bars(x, m.avg))
+        if self._plan_range != self.range_mhz:
+            self._plan_range = self.range_mhz
+            self._plan = channel_plan(*self.range_mhz)
+        best = channel_stats(self._plan, x, m)
+        self.ch_strip.set_data(self._plan, best)
+        self.lbl_best.setText(tr("Quietest channel: {ch} ({mhz} MHz, busy {occ} %)", ch=best.num,
+                                 mhz=fmt_num(best.center), occ=fmt_num(best.occ * 100, 1))
+                              if best else tr("Quietest channel: –"))
         self.lbl_frames.setText(tr("Frames: {n}", n=m.count))
-
-    def _channel_bars(self, x, avg):
-        centers, cw = channel_grid(*self.range_mhz)
-        lin = 10 ** (avg.astype(np.float64) / 10)
-        xs, ys = [], []
-        for c in centers:
-            a, b = np.searchsorted(x, [c - cw / 2, c + cw / 2])
-            if b <= a:
-                continue
-            v = 10 * np.log10(lin[a:b].mean())
-            left, right = c - cw / 2 + 1, c + cw / 2 - 1
-            xs += [left, left, right, right]
-            ys += [PMIN, v, v, PMIN]
-        return np.array(xs, float), np.array(ys, float)
 
     def _update_fps(self):
         ft = self.frame_times
@@ -1384,6 +1539,10 @@ class MainWindow(QMainWindow):
         ch = self._channel_at(fx)
         if ch is not None:
             parts[0] += tr(" (channel {ch})", ch=ch)
+        cs = self.ch_strip.entry_at(fx) if self.ch_strip.isVisible() else None
+        if cs is not None and cs.occ is not None:
+            parts.append(tr("channel {ch} ±10 MHz: busy {occ} %, average {avg} dBm, max {mx} dBm",
+                            ch=cs.num, occ=fmt_num(cs.occ * 100, 1), avg=fmt_num(cs.avg, 1), mx=f"{cs.mx:.0f}"))
         m = self.model
         f0, f1 = self.range_mhz
         if m.n and f0 <= fx < f1:

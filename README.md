@@ -13,7 +13,13 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
 
 - **Waterfall View** – power over time (newest at the top).
 - **Waveform View** – histogram: how often each signal level appeared at a given frequency.
-- **Real-time View** – current value, average and maximum, plus averages per 20 MHz channel.
+- **Real-time View** – current value, average and maximum.
+- **Channel strip** under the Real-time View – numbered channels (2.4 GHz: 1–13 and 14 at
+  2484 MHz; 5 GHz: 20 MHz channels 36–64, 100–144, 149–177), coloured by how busy each channel
+  is (teal = quiet, yellow → red = busy, grey = not enough data). *Busy* is the share of time
+  the level within ±10 MHz of the channel centre is more than 10 dB above the noise floor.
+- **Quietest channel** – shown in the top bar and framed in white in the channel strip; hovering
+  over a channel shows its busy share, average and maximum.
 - **Frequency range from – to**, both when connecting and while running; band presets are
   provided by the device itself.
 - Channel map – hovering shows frequency, channel and values.

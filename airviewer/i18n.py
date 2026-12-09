@@ -152,6 +152,16 @@ CS: dict[str, str] = {
     " (channel {ch})": " (kanál {ch})",
     "current {cur} / average {avg} / max {mx} dBm": "aktuální {cur} / průměr {avg} / max {mx} dBm",
     "{lvl} dBm: {n} hits": "{lvl} dBm: {n} zásahů",
+    "channel {ch} ±10 MHz: busy {occ} %, average {avg} dBm, max {mx} dBm":
+        "kanál {ch} ±10 MHz: vytížení {occ} %, průměr {avg} dBm, max {mx} dBm",
+    "Quietest channel: –": "Nejklidnější kanál: –",
+    "Quietest channel: {ch} ({mhz} MHz, busy {occ} %)": "Nejklidnější kanál: {ch} ({mhz} MHz, vytížení {occ} %)",
+    "Channel with the smallest share of time when the level within ±10 MHz of its centre\n"
+    "is more than 10 dB above the noise floor (ties: lower average level).\n"
+    "Marked with a white frame in the channel strip of the Real-time View.":
+        "Kanál, kde je úroveň v okně ±10 MHz kolem středu nejkratší dobu víc než 10 dB nad šumem\n"
+        "(při shodě rozhoduje nižší průměrná úroveň).\n"
+        "V pásu kanálů v Real-time View je označený bílým rámečkem.",
     "time {t} min": "čas {t} min",
     "cursor {lvl} dBm": "kurzor {lvl} dBm",
     "Save image": "Uložit obrázek",
