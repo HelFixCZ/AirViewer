@@ -1108,6 +1108,7 @@ class FinderDialog(QDialog):
     Kanál se vybírá v seznamu nebo kliknutím do grafu a zvýrazní se i v hlavním okně.
     Počítá se ve vlákně, aby se grafy v hlavním okně při plném waterfallu nezasekávaly."""
     scanned = Signal(int, object, object)          # číslo výpočtu, výsledky, (snímky, sekundy)
+    _table_vp = None                               # viewport seznamu (pro eventFilter)
 
     def __init__(self, win: "MainWindow"):
         super().__init__(win)
@@ -1270,9 +1271,15 @@ class FinderDialog(QDialog):
         t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         hdr = t.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        # šířky sloupců jednou po naplnění (_fit_columns); ResizeToContents by při každé změně buňky
+        # přeměřil celý sloupec – při 235 řádcích (5 MHz) to za běhu trvalo přes 10 s
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         hdr.setHighlightSections(False)
         hdr.setSectionsClickable(False)
+        self._col_widths: list[int] = []
+        self._fit_columns()
+        self._table_vp = t.viewport()              # při změně šířky se znovu rozdělí volné místo
+        self._table_vp.installEventFilter(self)
         t.itemSelectionChanged.connect(self._on_table_select)
         self.scale = ColorScale(tr("Above noise (dB):"), OCC_LUT, 0, EXCESS_MAX_DB)
         self.scale.setMinimumWidth(220)
@@ -1522,7 +1529,24 @@ class FinderDialog(QDialog):
                 item.setData(Qt.ItemDataRole.UserRole, c.center)
             t.item(r, 0).setData(Qt.ItemDataRole.DecorationRole, excess_color(c.excess))
             t.item(r, 6).setData(Qt.ItemDataRole.ForegroundRole, None if rate else QColor(140, 140, 140))
+        self._fit_columns()
         t.blockSignals(False)
+
+    def _fit_columns(self) -> None:
+        """Změří sloupce podle obsahu a roztáhne je na šířku tabulky."""
+        t = self.table
+        t.resizeColumnsToContents()
+        self._col_widths = [t.columnWidth(i) for i in range(t.columnCount())]
+        self._spread_columns()
+
+    def _spread_columns(self) -> None:
+        """Volné místo vpravo rozdělí rovným dílem mezi číselné sloupce (ty jsou zarovnané doprava,
+        mezery mezi hodnotami tak zůstanou stejné); když se tabulka nevejde, má sloupce podle obsahu."""
+        t, w = self.table, self._col_widths
+        free = max(t.viewport().width() - sum(w), 0)
+        extra, rest = divmod(free, len(w) - 1)
+        for i, width in enumerate(w):
+            t.setColumnWidth(i, width if i == 0 else width + extra + (i <= rest))
 
     def _apply_selection(self, scroll: bool = False) -> None:
         """Vybraný kanál: pás v grafu, rámeček v pásu kanálů, řádek seznamu, podrobnosti, hlavní okno."""
@@ -1631,8 +1655,11 @@ class FinderDialog(QDialog):
             self._apply_selection(scroll=True)
 
     def eventFilter(self, obj, ev):
-        if obj is self.plot and ev.type() == QEvent.Type.Leave:
+        kind = ev.type()                           # filtr dostává události už během stavby okna
+        if kind == QEvent.Type.Leave and obj is self.plot:
             self._hover_off()
+        elif kind == QEvent.Type.Resize and obj is self._table_vp:
+            self._spread_columns()
         return super().eventFilter(obj, ev)
 
     def showEvent(self, ev):

@@ -22,9 +22,12 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
   over a channel shows its busy share, average and maximum.
 - **Best frequency finder** (*Best frequency…* button, Ctrl+B) – for a 5, 10, 20 or 40 MHz link it
   evaluates every centre frequency in 5 MHz steps (2.4 GHz: on the 2412 + 5k grid) and ranks them by
-  the level that interference plus noise in the channel stays below 90 % of the time. Enter the
-  signal of your link and it estimates the SINR and 802.11n data rate (1×1 or 2×2), typically and in
-  the worst 10 % of the time. The selected frequency is highlighted on all charts.
+  the level that interference plus noise in the channel stays below 90 % of the time. The chart shows
+  that level across the band next to the median and the noise floor; the strip under it and the list
+  next to it show the best non-overlapping channels, coloured by how far they rise above the noise.
+  Enter the signal of your link and it estimates the SINR and 802.11n data rate (1×1 or 2×2),
+  typically and in the worst 10 % of the time. Pick a channel in the list or click it in the chart;
+  it is highlighted on all charts of the main window too.
 - **Frequency range from – to**, both when connecting and while running; band presets are
   provided by the device itself.
 - Channel map – hovering shows frequency, channel and values.
