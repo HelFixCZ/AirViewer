@@ -155,7 +155,7 @@ def _num(text: str):
 def parse_configuration(val: str) -> dict:
     """Rozebere odpověď CONFIGURATION na CONNECT (viz docstring modulu)."""
     fields = [f.strip() for f in val.split(",")]
-    cfg: dict = {}
+    cfg: dict = {"raw": val}                          # celý řádek – pro uložení do nahrávky
     if len(fields) > 6:
         cfg["firmware"] = fields[1]
         cfg["model"] = fields[4] or fields[5]
@@ -426,15 +426,31 @@ class _TeeSink:
 
 
 class Recorder:
+    """Nahrávka ve formátu py-ubnt-airviewer (<unix_ts>\\x01<řádek>); každý řádek hned na disk."""
+
     def __init__(self, path: str):
         self.path = path
         self.fh = open(path, "a", encoding="ascii", errors="replace", newline="\n")
 
-    def write(self, line: str) -> None:
-        self.fh.write(f"{time.time()}\x01{line}\n")
+    def write(self, line: str, ts: float | None = None) -> None:
+        self.fh.write(f"{time.time() if ts is None else ts}\x01{line}\n")
+        self.fh.flush()
 
     def close(self) -> None:
         self.fh.close()
+
+
+def format_frame(nr: int, vals: np.ndarray) -> str:
+    """Řádek FRAME jako od zařízení (celé dBm bez desetinných míst)."""
+    if np.all(vals == np.round(vals)):
+        text = ",".join(map(str, vals.astype(np.int32).tolist()))
+    else:
+        text = ",".join(f"{v:g}" for v in vals.tolist())
+    return f"FRAME: {nr},{text}"
+
+
+def format_range(lo_hz: float, hi_hz: float) -> str:
+    return f"SCAN RANGE: {int(round(lo_hz))},{int(round(hi_hz))}"
 
 
 # --------------------------------------------------------------------------- #

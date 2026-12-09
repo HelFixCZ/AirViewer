@@ -32,6 +32,9 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
   started again.
 - Recording and playback (format compatible with
   [py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer)), demo mode without a device.
+  Recording can be started and stopped at any time (*● Record* button or `F9`, a red *REC* marker
+  shows the time and frame count), and the data already collected can be saved as a recording
+  afterwards (*File → Save collected data as recording…*).
 - Debug log of all communication with the device (password excluded).
 - English and Czech user interface, switchable at any time.
 
@@ -71,6 +74,9 @@ use this protocol.
 | `Ctrl+R` | clear collected data |
 | `Ctrl+S` | save image (PNG) |
 | `Ctrl+O` | play back a recording |
+| `F9` | start / stop recording |
+| `Ctrl+Shift+S` | save collected data as a recording |
+| `Ctrl+B` | best frequency finder |
 | `Ctrl+L` | communication log |
 
 Individual charts can be hidden in the *View* menu.
@@ -100,7 +106,8 @@ stored in the registry; `--lang en|cs` on the command line overrides it for one 
   after airView is switched on).
 - **airView is already running on the device – don't log in via web** – only connects to an
   already running airView server.
-- **Record data to folder** – saves a `.dat` recording; play it back via
+- **Record data to folder** – starts recording as soon as you connect (the same as pressing
+  *● Record*); the folder is also used for recordings started later. Play them back via
   *File → Play recording*.
 - **Save debug log** – see below (enabled by default).
 

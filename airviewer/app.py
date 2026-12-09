@@ -8,6 +8,7 @@ import functools
 import os
 import re
 import sys
+import threading
 import time
 from collections import deque
 
@@ -16,22 +17,23 @@ os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 import numpy as np  # noqa: E402
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import (  # noqa: E402
-    QObject, QPointF, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal,
+    QEvent, QObject, QPointF, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (  # noqa: E402
     QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QAbstractItemView, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
-    QToolButton, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QAbstractItemView, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
+    QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import __version__, finder, i18n  # noqa: E402
 from .i18n import fmt_num, tr  # noqa: E402
 from .protocol import (  # noqa: E402
-    NODATA, RANGE_PRESETS, DemoSource, LiveConfig, LiveSource, ReplaySource, Sink,
+    NODATA, RANGE_PRESETS, DemoSource, LiveConfig, LiveSource, Recorder, ReplaySource, Sink, format_frame,
+    format_range,
 )
 
 CUSTOM_RANGE_IDX = next(i for i, p in enumerate(RANGE_PRESETS) if p[1] == -1)
@@ -71,18 +73,27 @@ COL_MAXIMUM = QColor(40, 60, 255)
 COL_CHANNELS = QColor(40, 115, 130)
 COL_FIND_P90 = QColor(255, 160, 40)
 COL_FIND_MED = QColor(60, 200, 170)
+COL_FIND_NOISE = QColor(140, 140, 140)
+COL_FIND_FILL = QColor(255, 160, 40, 50)
 COL_HIGHLIGHT = QColor(255, 255, 255, 38)
 OCC_MAX = 0.4                        # vytížení, při kterém je políčko kanálu úplně červené
 OCC_LUT = _lut([
     (0.00, (40, 115, 130)), (0.12, (70, 140, 110)), (0.30, (190, 175, 35)), (0.60, (225, 115, 30)),
     (1.00, (200, 35, 35)),
 ])
+EXCESS_MAX_DB = 20.0                 # rušení tolik dB nad šumem = políčko kanálu úplně červené
 
 
 def occ_color(occ: float | None) -> QColor:
     if occ is None:
         return QColor(70, 78, 82)
     r, g, b = OCC_LUT[min(255, int(occ / OCC_MAX * 255))]
+    return QColor(int(r), int(g), int(b))
+
+
+def excess_color(db: float) -> QColor:
+    """Barva podle toho, o kolik dB je rušení nad šumem – stejná škála jako vytížení kanálů."""
+    r, g, b = OCC_LUT[int(np.clip(db / EXCESS_MAX_DB, 0.0, 1.0) * 255)]
     return QColor(int(r), int(g), int(b))
 
 
@@ -119,7 +130,7 @@ def range_to_mhz(lo: float, hi: float) -> tuple[float, float]:
 
 
 def channel_of(f_mhz: float) -> int | None:
-    if 4900 <= f_mhz <= 6100:
+    if 5000 < f_mhz <= 6100:                 # pod 5000 MHz by vycházela záporná čísla
         ch = (f_mhz - 5000) / 5
     elif 2400 <= f_mhz <= 2500:
         if abs(f_mhz - 2484) <= 2.5:
@@ -435,6 +446,12 @@ class ChannelStrip(pg.GraphicsObject):
         self.entries, self.best = entries, best
         self.update()
 
+    def _fill(self, entry) -> QColor:
+        return occ_color(entry.occ)
+
+    def _label(self, entry) -> str:
+        return str(entry.num)
+
     def entry_at(self, f_mhz: float) -> ChannelInfo | None:
         for c in self.entries:
             if abs(f_mhz - c.center) <= c.box / 2:
@@ -472,7 +489,7 @@ class ChannelStrip(pg.GraphicsObject):
             if x1 < left or x0 > right:
                 continue
             rect = QRectF(x0 + 0.5, top + 1, max(1.0, x1 - x0 - 1), self.HEIGHT - 2)
-            p.fillRect(rect, occ_color(c.occ))
+            p.fillRect(rect, self._fill(c))
             if c is self.best:
                 p.setPen(QPen(QColor(255, 255, 255), 2))
                 p.drawRect(rect.adjusted(1, 1, -1, -1))
@@ -481,9 +498,11 @@ class ChannelStrip(pg.GraphicsObject):
         placed: list[tuple[float, float]] = []
         order = sorted(boxes, key=lambda br: br[0] is not self.best)
         for c, rect in order:
+            text = self._label(c)
+            if not text:
+                continue
             p.setFont(self._bold if c is self.best else self._font)
             fm = p.fontMetrics()
-            text = str(c.num)
             w = fm.horizontalAdvance(text)
             cx = rect.center().x()
             span = (cx - w / 2 - 3, cx + w / 2 + 3)
@@ -496,6 +515,29 @@ class ChannelStrip(pg.GraphicsObject):
             p.setPen(QColor(255, 255, 255))
             p.drawText(QPointF(cx - w / 2, y), text)
         p.restore()
+
+
+class ElidedLabel(QLabel):
+    """Popisek, který se při nedostatku místa zkrátí „…“; celý text je pak v tooltipu."""
+
+    def __init__(self, text: str = "", tip: str = ""):
+        super().__init__(text)
+        self._tip = tip
+        self.setToolTip(tip)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), 60), hint.height())
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        self.style().drawItemText(p, rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                  self.palette(), self.isEnabled(), text, self.foregroundRole())
+        tip = self._tip if text == self.text() else "\n\n".join(t for t in (self.text(), self._tip) if t)
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
 
 
 class RangeSpin(QDoubleSpinBox):
@@ -516,7 +558,7 @@ class Panel(QFrame):
         header.setObjectName("panelHeader")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(8, 2, 8, 2)
-        lbl = QLabel(title)
+        lbl = self.title = QLabel(title)
         lbl.setObjectName("panelTitle")
         hl.addWidget(lbl)
         hl.addStretch(1)
@@ -967,254 +1009,666 @@ class LogDialog(QDialog):
         self.text.appendPlainText(f"[{stamp}] {text}")
 
 
+@dataclasses.dataclass
+class StripBox:
+    """Políčko v pásu kanálů pod grafem hledání frekvence."""
+    num: int                           # pořadí v seznamu (popisek)
+    center: float                      # MHz
+    box: float                         # šířka kanálu, MHz
+    color: QColor
+
+
+class OptionStrip(ChannelStrip):
+    """Pás nepřekrývajících se kanálů pod grafem hledání frekvence.
+
+    Políčko = kanál v celé šířce, barva = o kolik je rušení 90 % času nad šumem (stejná škála
+    jako vytížení v Real-time View). Pořadí v seznamu je napsané jen u nejlepších a u vybraného
+    kanálu (ten má bílý rámeček) – čísla u všech by se pletla s čísly kanálů."""
+    LABELED = 10
+
+    def _fill(self, entry) -> QColor:
+        return entry.color
+
+    def _label(self, entry) -> str:
+        return str(entry.num) if entry.num <= self.LABELED or entry is self.best else ""
+
+
+class SegmentedButtons(QWidget):
+    """Několik přepínacích tlačítek vedle sebe, vybrané je tmavé (šířka kanálu, počet proudů)."""
+    changed = Signal(object)
+
+    def __init__(self, items, value):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self._values = [v for _, v, _ in items]
+        self.group = QButtonGroup(self)
+        for i, (text, _, tip) in enumerate(items):
+            btn = QToolButton()
+            btn.setObjectName("seg")
+            btn.setProperty("pos", "first" if i == 0 else "next")
+            btn.setText(text)
+            btn.setToolTip(tip)
+            btn.setCheckable(True)
+            self.group.addButton(btn, i)
+            lay.addWidget(btn)
+        self.set_value(value)
+        self.group.idClicked.connect(lambda i: self.changed.emit(self._values[i]))
+
+    def value(self):
+        return self._values[max(0, self.group.checkedId())]
+
+    def set_value(self, value) -> None:
+        self.group.button(self._values.index(value) if value in self._values else 0).setChecked(True)
+
+
+def _vline() -> QFrame:
+    sep = QFrame()
+    sep.setFrameShape(QFrame.Shape.VLine)
+    sep.setStyleSheet("color:#b0b0b0;")
+    return sep
+
+
+FINDER_STYLE = """
+#bottombar { background:#ececec; border-top:1px solid #c8c8c8; }
+#bottombar QLabel { color:#404040; }
+QToolButton#seg { background:#f8f8f8; color:#202020; border:1px solid #adadad; padding:2px 9px; }
+QToolButton#seg[pos="next"] { border-left:none; }
+QToolButton#seg:hover { background:#ffffff; }
+QToolButton#seg:checked { background:#353535; color:#ffffff; border-color:#353535; }
+QTableWidget#finderTable { background:#1e1e1e; color:#e6e6e6; border:none; outline:0; }
+QTableWidget#finderTable::item { padding:0 6px; border:none; }
+QTableWidget#finderTable::item:selected { background:#474747; color:#ffffff; }
+QTableWidget#finderTable QHeaderView { background:#2b2b2b; border:none; }
+QTableWidget#finderTable QHeaderView::section { background:#2b2b2b; color:#bdbdbd; border:none;
+    border-bottom:1px solid #454545; padding:3px 8px; }
+QTableWidget#finderTable QScrollBar { background:#1e1e1e; border:none; margin:0; }
+QTableWidget#finderTable QScrollBar:vertical { width:10px; }
+QTableWidget#finderTable QScrollBar:horizontal { height:10px; }
+QTableWidget#finderTable QScrollBar::handle { background:#4a4a4a; }
+QTableWidget#finderTable QScrollBar::handle:hover { background:#5c5c5c; }
+QTableWidget#finderTable QScrollBar::handle:vertical { min-height:24px; }
+QTableWidget#finderTable QScrollBar::handle:horizontal { min-width:24px; }
+QTableWidget#finderTable QScrollBar::add-line, QTableWidget#finderTable QScrollBar::sub-line {
+    width:0; height:0; border:none; }
+QTableWidget#finderTable QScrollBar::add-page, QTableWidget#finderTable QScrollBar::sub-page { background:none; }
+#details QLabel { color:#e6e6e6; }
+#details QLabel[role="key"] { color:#999999; }
+#details QLabel[role="note"] { color:#8a8a8a; }
+"""
+
+
 class FinderDialog(QDialog):
-    """Nejlepší frekvence pro spoj: všechny středy po 5 MHz pro zvolenou šířku kanálu."""
-    TOP = 12
+    """Nejlepší frekvence pro spoj: všechny středy po 5 MHz pro zvolenou šířku kanálu.
+
+    Uspořádané jako hlavní okno: nahoře lišta s volbami (šířka kanálu; signál spoje a počet proudů
+    jen pro odhad SINR a rychlosti) a výsledkem, pod ní graf rušení přes celé pásmo s pásem
+    nepřekrývajících se kanálů, jejich seznam od nejlepšího a podrobnosti vybraného kanálu.
+    Kanál se vybírá v seznamu nebo kliknutím do grafu a zvýrazní se i v hlavním okně.
+    Počítá se ve vlákně, aby se grafy v hlavním okně při plném waterfallu nezasekávaly."""
+    scanned = Signal(int, object, object)          # číslo výpočtu, výsledky, (snímky, sekundy)
 
     def __init__(self, win: "MainWindow"):
         super().__init__(win)
         self.win = win
         self.setWindowTitle(tr("Best frequency finder – AirViewer"))
-        self.resize(900, 640)
+        self.setStyleSheet(FINDER_STYLE)
         st = QSettings("AirViewer", "AirViewer")
         self._results: dict[float, list[finder.Candidate]] = {}
+        self._cands: list[finder.Candidate] = []          # všechny středy pro zvolenou šířku, od nejlepšího
+        self._by_key: dict[float, finder.Candidate] = {}
+        self._options: list[finder.Candidate] = []        # nepřekrývající se kanály, od nejlepšího
+        self._boxes: list[StripBox] = []
+        self._pinned: float | None = None                 # vybraný střed (seznam / klik do grafu)
+        self._ylim: tuple[float, float] | None = None
+        self._xspan: tuple[float, float] | None = None
         self._frames_done = -1
         self._span = (0, 0.0)
-        self._pinned: float | None = None      # vybraný střed (tabulka / klik do grafu)
+        self._info = ""
+        self._job = 0
+        self._running = self._again = False
+        self.scanned.connect(self._on_scanned)
 
-        self.cmb_width = QComboBox()
-        for w in finder.WIDTHS:
-            self.cmb_width.addItem(f"{w:g} MHz", w)
-        self.cmb_width.setCurrentIndex(max(0, self.cmb_width.findData(float(st.value("finder_width", 20.0)))))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self._build_bar(st))
+        self.split_v = QSplitter(Qt.Orientation.Vertical)
+        self.split_h = QSplitter(Qt.Orientation.Horizontal)
+        for sp in (self.split_v, self.split_h):
+            sp.setChildrenCollapsible(False)
+            sp.setHandleWidth(3)
+        self.split_v.addWidget(self._build_chart())
+        self.split_h.addWidget(self._build_list())
+        self.split_h.addWidget(self._build_details())
+        self.split_v.addWidget(self.split_h)
+        self.split_v.setSizes([300, 340])
+        self.split_h.setSizes([590, 390])
+        lay.addWidget(self.split_v, 1)
+        lay.addWidget(self._build_bottom())
+
+        if st.value("finder_geometry"):
+            self.restoreGeometry(st.value("finder_geometry"))
+        else:
+            self.resize(1000, 700)
+        for sp, key in ((self.split_v, "finder_split_v"), (self.split_h, "finder_split_h")):
+            if st.value(key):
+                sp.restoreState(st.value(key))
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self._show()
+
+    # ------------------------------------------------------------ stavba
+    def _build_bar(self, st: QSettings) -> QWidget:
+        self.seg_width = SegmentedButtons([(f"{w:g}", w, "") for w in finder.WIDTHS],
+                                          float(st.value("finder_width", 20.0)))
+        self.seg_width.changed.connect(self._width_changed)
         self.sp_signal = QSpinBox()
         self.sp_signal.setRange(-95, -20)
         self.sp_signal.setSuffix(" dBm")
         self.sp_signal.setValue(int(st.value("finder_signal", -65)))
         self.sp_signal.setToolTip(tr("Signal of your link as airOS shows it (Signal / RSSI).\n"
                                      "Used only for the SINR and data-rate estimate."))
-        self.cmb_streams = QComboBox()
-        self.cmb_streams.addItem(tr("1 stream (1×1)"), 1)
-        self.cmb_streams.addItem(tr("2 streams (2×2 MIMO)"), 2)
-        self.cmb_streams.setCurrentIndex(max(0, self.cmb_streams.findData(int(st.value("finder_streams", 2)))))
-        self.cmb_width.currentIndexChanged.connect(self._width_changed)
-        self.cmb_streams.currentIndexChanged.connect(self._show)
-        self.sp_signal.valueChanged.connect(self._show)
-
-        top = QHBoxLayout()
-        for label, wdg in ((tr("Channel width:"), self.cmb_width), (tr("Your link signal:"), self.sp_signal),
-                           (tr("Radio:"), self.cmb_streams)):
-            top.addWidget(QLabel(label))
-            top.addWidget(wdg)
-            top.addSpacing(12)
-        top.addStretch(1)
-
+        self.sp_signal.valueChanged.connect(self._link_changed)
+        self.seg_streams = SegmentedButtons([("1×1", 1, tr("1 stream (1×1)")),
+                                             ("2×2", 2, tr("2 streams (2×2 MIMO)"))],
+                                            int(st.value("finder_streams", 2)))
+        self.seg_streams.changed.connect(self._link_changed)
         self.lbl_best = QLabel()
-        self.lbl_best.setWordWrap(True)
-        self.lbl_best.setTextFormat(Qt.TextFormat.RichText)
+        font = self.lbl_best.font()
+        font.setBold(True)
+        self.lbl_best.setFont(font)
 
+        bar = QFrame()
+        bar.setObjectName("infobar")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(8, 4, 8, 4)
+        h.setSpacing(6)
+        h.addWidget(QLabel(tr("Channel width:")))
+        h.addWidget(self.seg_width)
+        h.addWidget(QLabel("MHz"))
+        h.addSpacing(6)
+        h.addWidget(_vline())
+        h.addSpacing(6)
+        h.addWidget(QLabel(tr("Link signal:")))
+        h.addWidget(self.sp_signal)
+        h.addSpacing(10)
+        h.addWidget(QLabel(tr("Radio:")))
+        h.addWidget(self.seg_streams)
+        h.addStretch(1)
+        h.addWidget(self.lbl_best)
+        return bar
+
+    def _build_chart(self) -> QWidget:
         self.plot = make_plot(tr("Level (dBm)"), 30)
-        self.plot.getPlotItem().getViewBox().setMouseEnabled(x=False, y=False)
-        self.plot.getPlotItem().setLabel("bottom", tr("Centre frequency (MHz)"), color="#e6e6e6")
-        self.plot.setMinimumHeight(190)
-        self.c_p90 = pg.PlotDataItem(pen=pg.mkPen(COL_FIND_P90, width=1.6), name="p90")
+        self.plot.setMinimumHeight(170)
+        pi = self.plot.getPlotItem()
+        pi.setLabel("bottom", tr("Centre frequency (MHz)"), color="#e6e6e6")
+        self.vb = pi.getViewBox()
+        self.region = pg.LinearRegionItem(movable=False, brush=pg.mkBrush(COL_HIGHLIGHT),
+                                          pen=pg.mkPen(255, 255, 255, 160))
+        self.region.setZValue(-10)
+        self.c_noise = pg.PlotDataItem(pen=pg.mkPen(COL_FIND_NOISE, style=Qt.PenStyle.DashLine))
         self.c_med = pg.PlotDataItem(pen=pg.mkPen(COL_FIND_MED, width=1.2))
-        self.c_noise = pg.PlotDataItem(pen=pg.mkPen(140, 140, 140, style=Qt.PenStyle.DashLine))
-        self.sel_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen(255, 255, 255, 220, width=1.5))
-        for item in (self.c_noise, self.c_med, self.c_p90, self.sel_line):
+        self.c_p90 = pg.PlotDataItem(pen=pg.mkPen(COL_FIND_P90, width=1.6))
+        self.fill = pg.FillBetweenItem(self.c_noise, self.c_p90, brush=pg.mkBrush(COL_FIND_FILL))
+        for item in (self.region, self.fill, self.c_noise, self.c_med, self.c_p90):
             self.plot.addItem(item)
-        self.plot.scene().sigMouseClicked.connect(self._on_plot_click)
-        legend = SeriesLegend([("line", COL_FIND_P90, tr("90 % of time below")), ("line", COL_FIND_MED, tr("Median")),
-                               ("line", QColor(140, 140, 140), tr("Noise"))])
-        legend.setToolTip("")
-        legend.setCursor(Qt.CursorShape.ArrowCursor)
-        legend.toggled.connect(lambda i, on: (self.c_p90, self.c_med, self.c_noise)[i].setVisible(on))
+        self.strip = OptionStrip()
+        self.cursor = pg.InfiniteLine(angle=90, movable=False,
+                                      pen=pg.mkPen(255, 255, 255, 150, style=Qt.PenStyle.DashLine))
+        self.cursor.setZValue(10)
+        self.msg = pg.TextItem(color=(170, 170, 170), anchor=(0.5, 0.5))
+        for item in (self.strip, self.cursor, self.msg):
+            self.plot.addItem(item, ignoreBounds=True)
+        self.region.hide()
+        self.cursor.hide()
+        self.vb.sigRangeChanged.connect(self.strip.view_changed)
+        self.vb.sigResized.connect(self.strip.view_changed)
+        self.vb.sigResized.connect(self._fit_y)
+        self.plot.scene().sigMouseMoved.connect(self._on_hover)
+        self.plot.scene().sigMouseClicked.connect(self._on_click)
+        self.plot.installEventFilter(self)
+        legend = SeriesLegend([("line", COL_FIND_P90, tr("90 % of time below")),
+                               ("line", COL_FIND_MED, tr("Typical (median)")),
+                               ("line", COL_FIND_NOISE, tr("Noise")), ("box", COL_CHANNELS, tr("Channels"))])
+        legend.toggled.connect(self._toggle_series)
+        self.chart_panel = Panel("", legend, self.plot)
+        return self.chart_panel
 
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels([
-            "#", tr("Centre (MHz)"), tr("Channel"), tr("Busy"), tr("Median"), tr("90 % below"), tr("Max"),
-            tr("SINR typ. / 90 %"), tr("Est. rate typ. / 90 %")])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        hdr = self.table.horizontalHeader()
+    @staticmethod
+    def _align(col: int):
+        horiz = Qt.AlignmentFlag.AlignLeft if col == 0 else Qt.AlignmentFlag.AlignRight
+        return horiz | Qt.AlignmentFlag.AlignVCenter
+
+    def _build_list(self) -> QWidget:
+        heads = ("#", tr("Centre"), tr("Channel"), tr("Interference\n90 % below"), tr("Busy"),
+                 tr("SINR\n90 % of time"), tr("Est. rate\n90 % of time"))
+        tips = ("", "", "",
+                tr("Interference plus noise in the channel stays below this level 90 % of the time.\n"
+                   "The list is sorted by it."),
+                tr("Share of time when the level in the channel is more than 3 dB above the noise."),
+                tr("Your link signal minus the interference level that is not exceeded 90 % of the time."),
+                tr("Rough 802.11n PHY rate at that SINR (airMAX M)."))
+        t = self.table = QTableWidget(0, len(heads))
+        t.setObjectName("finderTable")
+        for col, (text, tip) in enumerate(zip(heads, tips)):
+            item = QTableWidgetItem(text)
+            item.setTextAlignment(self._align(col))
+            item.setToolTip(tip)
+            t.setHorizontalHeaderItem(col, item)
+        vh = t.verticalHeader()
+        vh.hide()
+        vh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        vh.setDefaultSectionSize(22)
+        t.setShowGrid(False)
+        t.setWordWrap(False)
+        t.setIconSize(QSize(10, 10))
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        hdr = t.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-        self.table.itemSelectionChanged.connect(self._on_select)
+        hdr.setHighlightSections(False)
+        hdr.setSectionsClickable(False)
+        t.itemSelectionChanged.connect(self._on_table_select)
+        self.scale = ColorScale(tr("Above noise (dB):"), OCC_LUT, 0, EXCESS_MAX_DB)
+        self.scale.setMinimumWidth(220)
+        self.list_panel = Panel("", self.scale, t)
+        return self.list_panel
 
-        self.lbl_info = QLabel()
-        self.lbl_info.setWordWrap(True)
-        self.lbl_info.setStyleSheet("color:#606060;")
-        btn_close = QPushButton(tr("Close"))
-        btn_close.clicked.connect(self.close)
-        bottom = QHBoxLayout()
-        bottom.addWidget(self.lbl_info, 1)
-        bottom.addWidget(btn_close)
+    def _build_details(self) -> QWidget:
+        body = QWidget()
+        body.setObjectName("details")
+        g = QGridLayout(body)
+        g.setContentsMargins(12, 10, 12, 10)
+        g.setHorizontalSpacing(18)
+        g.setVerticalSpacing(5)
+        self.d: dict[str, QLabel] = {}
 
-        plot_panel = Panel(tr("Interference and noise in the channel"), legend, self.plot)
+        def text(s: str, role: str = "") -> QLabel:
+            lbl = QLabel(s)
+            if role:
+                lbl.setProperty("role", role)
+            return lbl
 
-        lay = QVBoxLayout(self)
-        lay.addLayout(top)
-        lay.addWidget(self.lbl_best)
-        lay.addWidget(plot_panel, 2)
-        lay.addWidget(self.table, 3)
-        lay.addLayout(bottom)
+        def value(name: str, bold: bool = False) -> QLabel:
+            lbl = text("–")
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            if bold:
+                font = lbl.font()
+                font.setBold(True)
+                lbl.setFont(font)
+            self.d[name] = lbl
+            return lbl
 
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.refresh)
-        self.timer.start(2000)
+        row = 0
+        for name, key in (("range", tr("Occupies")), ("busy", tr("Busy")), ("peak", tr("Peak")), ("dfs", "DFS")):
+            g.addWidget(text(key, "key"), row, 0)
+            g.addWidget(value(name), row, 1, 1, 2)
+            row += 1
+        g.setRowMinimumHeight(row, 8)
+        row += 1
+        g.addWidget(text(tr("Typical"), "key"), row, 1)
+        g.addWidget(text(tr("90 % of time"), "key"), row, 2)
+        row += 1
+        for name, key in (("level", tr("Interference")), ("excess", tr("Above noise")), ("sinr", "SINR"),
+                          ("rate", tr("Est. rate")), ("mod", tr("Modulation")), ("mcs", "MCS")):
+            g.addWidget(text(key, "key"), row, 0)
+            g.addWidget(value(name + "0", name == "rate"), row, 1)
+            g.addWidget(value(name + "1", name == "rate"), row, 2)
+            row += 1
+        g.setRowMinimumHeight(row, 8)
+        note = self.d["note"] = text("", "note")
+        note.setWordWrap(True)
+        g.addWidget(note, row + 1, 0, 1, 4)
+        g.setRowStretch(row + 2, 1)
+        g.setColumnStretch(3, 1)
+        spacer = QWidget()
+        spacer.setFixedHeight(self.scale.sizeHint().height())      # záhlaví stejně vysoké jako u seznamu
+        self.details_panel = Panel("", spacer, body)
+        return self.details_panel
 
-    # ------------------------------------------------------------ výpočet
+    def _build_bottom(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("bottombar")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(8, 4, 8, 5)
+        self.lbl_status = ElidedLabel()
+        btn = QPushButton(tr("Close"))
+        btn.setAutoDefault(False)
+        btn.clicked.connect(self.close)
+        h.addWidget(self.lbl_status, 1)
+        h.addWidget(btn)
+        return bar
+
+    # ------------------------------------------------------------ výpočet (ve vlákně)
     def refresh(self, force: bool = False) -> None:
+        if self._running:
+            self._again = self._again or force
+            return
         m = self.win.model
         if not force and m.count == self._frames_done:
             return
         self._frames_done = m.count
         rng = self.win.range_mhz
+        self._job += 1
         if rng is None or m.n == 0 or m.floor is None or m.filled < finder.MIN_FRAMES:
-            self._results = {}
-            self._span = (0, 0.0)
-        else:
-            rows, ts = m.waterfall()
-            self._results = finder.scan(rows, rng[0], rng[1], m.floor, m.nodata)
-            self._span = (len(rows), float(ts[-1] - ts[0]))
-        self._show()
+            self._results, self._span = {}, (0, 0.0)
+            self._show()
+            return
+        rows, ts = m.waterfall()
+        if rows.base is not None:                  # pohled do bufferu, do kterého model dál zapisuje
+            rows = rows.copy()
+        args = (rows, rng[0], rng[1], m.floor, m.nodata)
+        self._running = True
+        threading.Thread(target=self._scan, args=(self._job, args, (len(rows), float(ts[-1] - ts[0]))),
+                         name="finder", daemon=True).start()
+        if not self._results:
+            self._show()                           # „Počítám…“
 
-    def _streams(self) -> int:
-        return int(self.cmb_streams.currentData())
+    def _scan(self, job: int, args, span) -> None:
+        try:
+            res = finder.scan(*args)
+        except Exception:                          # noqa: BLE001 – při chybě se výsledek jen neukáže
+            res = {}
+        try:
+            self.scanned.emit(job, res, span)
+        except RuntimeError:                       # okno mezitím zaniklo
+            pass
+
+    def _on_scanned(self, job: int, res, span) -> None:
+        self._running = False
+        if job == self._job:
+            self._results, self._span = res, span
+            self._show()
+        if self._again:
+            self._again = False
+            self.refresh(force=True)
+
+    # ------------------------------------------------------------ zobrazení
+    def _width(self) -> float:
+        return float(self.seg_width.value())
+
+    @staticmethod
+    def _key(f: float) -> float:
+        return round(float(f), 3)
+
+    @staticmethod
+    def _mhz(f: float) -> str:
+        return fmt_num(f, 0 if f == int(f) else 1)
+
+    def _channel(self, f: float) -> int | None:
+        return self.win._channel_at(f)
+
+    def _ch_text(self, f: float) -> str:
+        ch = self._channel(f)
+        return tr(" (channel {ch})", ch=ch) if ch is not None else ""
 
     def _rate(self, c: finder.Candidate, level: float) -> finder.Rate | None:
-        return finder.estimate_rate(self.sp_signal.value() - level, c.width, self._streams())
+        return finder.estimate_rate(self.sp_signal.value() - level, c.width, int(self.seg_streams.value()))
 
-    def _rate_text(self, c: finder.Candidate, level: float) -> str:
-        r = self._rate(c, level)
-        if r is None:
-            return tr("no link")
-        return tr("≈ {mbps} Mbit/s (MCS {mcs}, {mod})", mbps=fmt_num(r.mbps, 0 if r.mbps >= 10 else 1),
-                  mcs=r.mcs, mod=r.modulation)
-
-    def _rate_pair(self, c: finder.Candidate) -> str:
-        vals = []
-        for level in (c.median, c.p90):
-            r = self._rate(c, level)
-            vals.append(fmt_num(r.mbps, 0 if r.mbps >= 10 else 1) if r else "0")
-        return tr("{a} / {b} Mbit/s", a=vals[0], b=vals[1])
+    @staticmethod
+    def _mbps(r: finder.Rate) -> str:
+        return f"{fmt_num(r.mbps, 0 if r.mbps >= 10 else 1)} Mbit/s"
 
     def _show(self) -> None:
-        st = QSettings("AirViewer", "AirViewer")
-        width = float(self.cmb_width.currentData())
-        st.setValue("finder_width", width)
-        st.setValue("finder_signal", self.sp_signal.value())
-        st.setValue("finder_streams", self._streams())
-        cands = self._results.get(width, [])
-        prev = self._pinned
-        self.table.blockSignals(True)
-        self.table.setRowCount(0)
+        width = self._width()
+        self.chart_panel.title.setText(tr("Interference and noise in a {w} MHz channel", w=f"{width:g}"))
+        self.list_panel.title.setText(tr("Best non-overlapping {w} MHz channels", w=f"{width:g}"))
+        cands = self._cands = self._results.get(width, [])
+        self._by_key = {self._key(c.center): c for c in cands}
+        self._options = finder.distinct(cands)
+        self._boxes = [StripBox(i + 1, c.center, c.width, excess_color(c.excess))
+                       for i, c in enumerate(self._options)]
         if not cands:
-            self.c_p90.setData([], [])
-            self.c_med.setData([], [])
-            self.c_noise.setData([], [])
-            self.sel_line.hide()
-            self.lbl_best.setText(tr("Collecting data… (at least {n} frames are needed and the {w} MHz window "
-                                     "must fit into the scanned range)", n=finder.MIN_FRAMES, w=f"{width:g}"))
-            self.lbl_info.setText("")
-            self.table.blockSignals(False)
-            self.win.set_highlight(None)
+            self._show_empty(width)
             return
+        self.msg.hide()
         by_freq = sorted(cands, key=lambda c: c.center)
         x = np.array([c.center for c in by_freq])
-        self.c_p90.setData(x, [c.p90 for c in by_freq])
-        self.c_med.setData(x, [c.median for c in by_freq])
-        self.c_noise.setData(x, [c.noise for c in by_freq])
-        lo = min(c.noise for c in by_freq) - 5
-        hi = max(c.p90 for c in by_freq) + 5
-        vb = self.plot.getPlotItem().getViewBox()
-        vb.setXRange(x[0] - width / 2, x[-1] + width / 2, padding=0)
-        vb.setYRange(lo, hi, padding=0)
+        self.c_noise.setData(x, np.array([c.noise for c in by_freq]))
+        self.c_med.setData(x, np.array([c.median for c in by_freq]))
+        self.c_p90.setData(x, np.array([c.p90 for c in by_freq]))
+        self.fill.setVisible(self.c_p90.isVisible())         # skrytá jen legendou
+        lo = 5 * np.floor((min(c.noise for c in by_freq) - 3) / 5)     # po 5 dB – osa neposkakuje
+        hi = 5 * np.ceil((max(c.p90 for c in by_freq) + 3) / 5)
+        self._ylim = (float(lo), float(hi))
+        rng = self.win.range_mhz or (float(x[0] - width / 2), float(x[-1] + width / 2))
+        if self._xspan != rng:
+            self._xspan = rng
+            self.vb.setLimits(xMin=rng[0], xMax=rng[1], minXRange=min(10.0, rng[1] - rng[0]))
+            self.vb.setXRange(*rng, padding=0)
+        self._fit_y()
 
         best = cands[0]
-        sig = self.sp_signal.value()
-        self.lbl_best.setText(tr(
-            "<b>Best for {w} MHz: {f} MHz</b>{ch} – interference and noise in the channel are typically "
-            "{med} dBm and stay below {p90} dBm 90 % of the time (busy {busy} %).<br>"
-            "With your signal {sig} dBm: typically SINR ≈ {s1} dB, {r1}; in the worst 10 % of the time "
-            "SINR ≈ {s2} dB, {r2}.",
-            w=f"{width:g}", f=fmt_num(best.center), ch=self._ch_text(best.center, " (channel {ch})"),
-            med=fmt_num(best.median, 1), p90=fmt_num(best.p90, 1), busy=fmt_num(best.busy * 100, 1), sig=sig,
-            s1=fmt_num(sig - best.median, 0), r1=self._rate_text(best, best.median),
-            s2=fmt_num(sig - best.p90, 0), r2=self._rate_text(best, best.p90)))
-
-        shown = cands[: self.TOP]
-        if prev is not None and prev not in [c.center for c in shown]:
-            shown.append(next((c for c in cands if c.center == prev), shown[-1]))
-        self.table.setRowCount(len(shown))
-        for r, c in enumerate(shown):
-            vals = [str(cands.index(c) + 1), fmt_num(c.center), self._ch_text(c.center, "{ch}") or "–",
-                    f"{fmt_num(c.busy * 100, 1)} %", f"{fmt_num(c.median, 1)} dBm", f"{fmt_num(c.p90, 1)} dBm",
-                    f"{c.mx:.0f} dBm",
-                    f"{fmt_num(sig - c.median, 0)} / {fmt_num(sig - c.p90, 0)} dB", self._rate_pair(c)]
-            for col, v in enumerate(vals):
-                item = QTableWidgetItem(v)
-                item.setData(Qt.ItemDataRole.UserRole, c.center)
-                if col != 2:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(r, col, item)
-        row = next((r for r, c in enumerate(shown) if c.center == prev), 0)
-        self.table.selectRow(row)
-        self.table.blockSignals(False)
-        self._on_select()
-
+        self.lbl_best.setText(tr("Best: {f} MHz{ch}", f=fmt_num(best.center), ch=self._ch_text(best.center)))
+        if self._pinned not in self._by_key:
+            self._pinned = self._key(best.center)
+        self._fill_table()
+        self._apply_selection()
         frames, secs = self._span
-        self.lbl_info.setText(tr(
-            "Based on the last {n} frames ({t}). Centre frequencies in 5 MHz steps, whole channel inside the "
-            "scanned range. Rough estimate – check that the frequency is allowed in your country "
-            "(5,250–5,725 MHz needs DFS).", n=frames, t=fmt_duration(secs)))
+        self._info = tr("Last {n} frames ({t}), centre frequencies in 5 MHz steps. Rough estimate – check that "
+                        "the frequency is allowed in your country.", n=frames, t=fmt_duration(secs))
+        if not self.cursor.isVisible():
+            self.lbl_status.setText(self._info)
 
-    def _ch_text(self, f: float, fmt: str) -> str:
-        ch = channel_of(f)
-        return tr(fmt, ch=ch) if ch is not None else ""
+    def _show_empty(self, width: float) -> None:
+        for curve in (self.c_p90, self.c_med, self.c_noise):
+            curve.setData([], [])
+        self.fill.hide()                    # prázdná křivka si nechává starou cestu, výplň by zůstala
+        self.strip.set_data([], None)
+        self.region.hide()
+        self.table.setRowCount(0)
+        self._pinned = None
+        self._set_details(None)
+        self.lbl_best.setText(tr("Best: –"))
+        m = self.win.model
+        if self._running:
+            text = tr("Calculating…")
+        elif self._results:
+            text = tr("A {w} MHz channel does not fit into the scanned range.", w=f"{width:g}")
+        elif m.n == 0:
+            text = tr("Waiting for data…")
+        else:
+            text = tr("Collecting data… {n} of {min} frames", n=min(m.filled, finder.MIN_FRAMES),
+                      min=finder.MIN_FRAMES)
+        # prázdný graf přes skenovaný rozsah (jako grafy hlavního okna), ne výchozí 0–1
+        rng = self.win.range_mhz or tuple(self.win.pw_wf.getPlotItem().getViewBox().viewRange()[0])
+        if self._xspan != rng:
+            self._xspan = rng
+            self.vb.setLimits(xMin=rng[0], xMax=rng[1], minXRange=min(10.0, rng[1] - rng[0]))
+            self.vb.setXRange(*rng, padding=0)
+        self._ylim = self._ylim or (-100.0, -40.0)
+        self._fit_y()
+        self.msg.setText(text)
+        self.msg.setPos((rng[0] + rng[1]) / 2, sum(self._ylim) / 2)
+        self.msg.show()
+        self._info = text
+        self.lbl_status.setText(text)
+        if self.isVisible():
+            self.win.set_highlight(None)
 
-    def _selected(self) -> float | None:
-        items = self.table.selectedItems()
-        return items[0].data(Qt.ItemDataRole.UserRole) if items else None
+    def _fit_y(self, *_) -> None:
+        """Rozsah osy y podle dat a místo dole pro pás kanálů (ten má pevnou výšku v pixelech)."""
+        if self._ylim is None:
+            return
+        lo, hi = self._ylim
+        if self.strip.isVisible():
+            px = OptionStrip.HEIGHT + 4
+            lo -= (hi - lo) * px / max(self.vb.height() - px, 40.0)
+        self.vb.setYRange(lo, hi, padding=0)
 
-    def _width_changed(self) -> None:
+    def _fill_table(self) -> None:
+        t = self.table
+        sig = self.sp_signal.value()
+        t.blockSignals(True)
+        t.setRowCount(len(self._options))
+        for r, c in enumerate(self._options):
+            rate = self._rate(c, c.p90)
+            ch = self._channel(c.center)
+            vals = (str(r + 1), f"{fmt_num(c.center)} MHz", "–" if ch is None else str(ch),
+                    f"{fmt_num(c.p90, 1)} dBm", f"{fmt_num(c.busy * 100, 1)} %", f"{fmt_num(sig - c.p90, 0)} dB",
+                    self._mbps(rate) if rate else tr("no link"))
+            for col, text in enumerate(vals):
+                item = t.item(r, col)
+                if item is None:
+                    item = QTableWidgetItem()
+                    item.setTextAlignment(self._align(col))
+                    t.setItem(r, col, item)
+                item.setText(text)
+                item.setData(Qt.ItemDataRole.UserRole, c.center)
+            t.item(r, 0).setData(Qt.ItemDataRole.DecorationRole, excess_color(c.excess))
+            t.item(r, 6).setData(Qt.ItemDataRole.ForegroundRole, None if rate else QColor(140, 140, 140))
+        t.blockSignals(False)
+
+    def _apply_selection(self, scroll: bool = False) -> None:
+        """Vybraný kanál: pás v grafu, rámeček v pásu kanálů, řádek seznamu, podrobnosti, hlavní okno."""
+        c = self._by_key.get(self._pinned)
+        if c is None:
+            return
+        n = next((i + 1 for i, o in enumerate(self._options) if o is c), None)
+        self.region.setRegion((c.lo, c.hi))
+        self.region.show()
+        self.strip.set_data(self._boxes, self._boxes[n - 1] if n else None)
+        t = self.table
+        t.blockSignals(True)
+        if n:
+            t.selectRow(n - 1)
+            if scroll:
+                t.scrollToItem(t.item(n - 1, 0))
+        else:
+            t.clearSelection()
+        t.blockSignals(False)
+        self._set_details(c, n)
+        if self.isVisible():
+            self.win.set_highlight((c.lo, c.hi))
+
+    def _set_details(self, c: finder.Candidate | None, n: int | None = None) -> None:
+        d = self.d
+        if c is None:
+            self.details_panel.title.setText(tr("Selected channel"))
+            for lbl in d.values():
+                lbl.setText("–")
+            d["note"].setText("")
+            return
+        name = f"{fmt_num(c.center)} MHz{self._ch_text(c.center)}"
+        self.details_panel.title.setText(f"#{n} – {name}" if n else name)
+        d["range"].setText(f"{self._mhz(c.lo)}–{self._mhz(c.hi)} MHz")
+        d["busy"].setText(tr("{p} % of the time", p=fmt_num(c.busy * 100, 1)))
+        d["peak"].setText(f"{fmt_num(c.mx)} dBm")
+        d["dfs"].setText(tr("yes ({lo}–{hi} MHz)", lo=fmt_num(finder.DFS_MHZ[0]), hi=fmt_num(finder.DFS_MHZ[1]))
+                         if c.dfs else tr("no"))
+        sig = self.sp_signal.value()
+        for i, level in enumerate((c.median, c.p90)):
+            rate = self._rate(c, level)
+            d[f"level{i}"].setText(f"{fmt_num(level, 1)} dBm")
+            d[f"excess{i}"].setText(f"{fmt_num(max(0.0, level - c.noise), 1)} dB")
+            d[f"sinr{i}"].setText(f"{fmt_num(sig - level)} dB")
+            d[f"rate{i}"].setText(self._mbps(rate) if rate else tr("no link"))
+            d[f"mod{i}"].setText(rate.modulation if rate else "–")
+            d[f"mcs{i}"].setText(str(rate.mcs) if rate else "–")
+        radio = "1×1" if self.seg_streams.value() == 1 else "2×2 MIMO"
+        d["note"].setText(tr("Estimate for signal {sig} dBm, {radio}.", sig=sig, radio=radio))
+
+    # ------------------------------------------------------------ ovládání
+    def _width_changed(self, width) -> None:
+        QSettings("AirViewer", "AirViewer").setValue("finder_width", width)
         self._pinned = None
         self._show()
+        self.table.scrollToTop()
 
-    def _on_select(self) -> None:
-        f = self._selected()
-        if f is None:
-            return
-        self._pinned = f
-        width = float(self.cmb_width.currentData())
-        self.sel_line.setPos(f)
-        self.sel_line.show()
-        self.win.set_highlight((f - width / 2, f + width / 2))
-
-    def _on_plot_click(self, ev) -> None:
-        vb = self.plot.getPlotItem().getViewBox()
-        cands = self._results.get(float(self.cmb_width.currentData()), [])
-        if not cands or not vb.sceneBoundingRect().contains(ev.scenePos()):
-            return
-        fx = vb.mapSceneToView(ev.scenePos()).x()
-        self._pinned = min(cands, key=lambda c: abs(c.center - fx)).center
+    def _link_changed(self, *_) -> None:
+        st = QSettings("AirViewer", "AirViewer")
+        st.setValue("finder_signal", self.sp_signal.value())
+        st.setValue("finder_streams", self.seg_streams.value())
         self._show()
+
+    def _toggle_series(self, i: int, on: bool) -> None:
+        (self.c_p90, self.c_med, self.c_noise, self.strip)[i].setVisible(on)
+        if i == 0:
+            self.fill.setVisible(on and bool(self._cands))
+        elif i == 3:
+            self._fit_y()
+
+    def _on_table_select(self) -> None:
+        items = self.table.selectedItems()
+        if items:
+            self._pinned = self._key(items[0].data(Qt.ItemDataRole.UserRole))
+            self._apply_selection()
+
+    def _nearest(self, fx: float) -> finder.Candidate | None:
+        return min(self._cands, key=lambda c: abs(c.center - fx)) if self._cands else None
+
+    def _on_hover(self, pos) -> None:
+        if not self._cands or not self.vb.sceneBoundingRect().contains(pos):
+            self._hover_off()
+            return
+        c = self._nearest(self.vb.mapSceneToView(pos).x())
+        self.cursor.setPos(c.center)
+        self.cursor.show()
+        self.lbl_status.setText(tr("{f} MHz{ch}: 90 % of time below {p90} dBm, typically {med} dBm, busy {busy} %",
+                                   f=fmt_num(c.center), ch=self._ch_text(c.center), p90=fmt_num(c.p90, 1),
+                                   med=fmt_num(c.median, 1), busy=fmt_num(c.busy * 100, 1)))
+
+    def _hover_off(self) -> None:
+        if self.cursor.isVisible():
+            self.cursor.hide()
+            self.lbl_status.setText(self._info)
+
+    def _on_click(self, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton or not self.vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        if ev.double():
+            if self._xspan:
+                self.vb.setXRange(*self._xspan, padding=0)
+            return
+        c = self._nearest(self.vb.mapSceneToView(ev.scenePos()).x())
+        if c is not None:
+            self._pinned = self._key(c.center)
+            self._apply_selection(scroll=True)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.plot and ev.type() == QEvent.Type.Leave:
+            self._hover_off()
+        return super().eventFilter(obj, ev)
 
     def showEvent(self, ev):
         super().showEvent(ev)
+        if ev.spontaneous():                       # obnovení z minimalizace
+            return
         self.timer.start(2000)
         self.refresh(force=True)
+        c = self._by_key.get(self._pinned)
+        if c is not None:
+            self.win.set_highlight((c.lo, c.hi))
+        self.table.setFocus()
 
-    def closeEvent(self, ev):
+    def done(self, r):
+        """Zavření (Close, Esc, křížek i zavření hlavního okna) – zastaví obnovu a uloží rozvržení."""
         self.timer.stop()
+        self._hover_off()
         self.win.set_highlight(None)
-        super().closeEvent(ev)
+        st = QSettings("AirViewer", "AirViewer")
+        st.setValue("finder_geometry", self.saveGeometry())
+        st.setValue("finder_split_v", self.split_v.saveState())
+        st.setValue("finder_split_h", self.split_h.saveState())
+        super().done(r)
 
-    def reject(self):
-        self.timer.stop()
-        self.win.set_highlight(None)
-        super().reject()
+
+def save_frames(path: str, rows: np.ndarray, ts: np.ndarray, config_raw: str | None,
+                range_hz: tuple[float, float]) -> int:
+    """Uloží nasbírané snímky jako nahrávku .dat (přehraje ji Play recording); vrátí počet snímků."""
+    t0 = float(ts[0]) if len(ts) else time.time()
+    with open(path, "w", encoding="ascii", errors="replace", newline="\n") as fh:
+        if config_raw:
+            fh.write(f"{t0}\x01CONFIGURATION: {config_raw}\n")
+        fh.write(f"{t0}\x01{format_range(*range_hz)}\n")
+        for i, (row, t) in enumerate(zip(rows, ts)):
+            fh.write(f"{float(t)}\x01{format_frame(i, row)}\n")
+    return len(rows)
 
 
 # --------------------------------------------------------------------------- #
@@ -1262,6 +1716,10 @@ class MainWindow(QMainWindow):
         self._had_error = False
         self.log_dialog = LogDialog(self)
         self.finder_dialog: FinderDialog | None = None
+        self.recorder: Recorder | None = None
+        self._rec_frames = 0
+        self._rec_t0 = 0.0
+        self._range_hz: tuple[float, float] | None = None
         self._highlights: list[pg.LinearRegionItem] = []
 
         self._build_ui()
@@ -1291,11 +1749,10 @@ class MainWindow(QMainWindow):
         bar.setObjectName("infobar")
         h = QHBoxLayout(bar)
         h.setContentsMargins(8, 3, 6, 3)
-        self.lbl_device = QLabel(tr("Device: not connected"))
+        self.lbl_device = ElidedLabel(tr("Device: not connected"))
         self.lbl_frames = QLabel(tr("Frames: {n}", n=0))
         self.lbl_fps = QLabel(f"FPS: {fmt_num(0, 1)}")
-        self.lbl_best = QLabel(tr("Quietest channel: –"))
-        self.lbl_best.setToolTip(tr(
+        self.lbl_best = ElidedLabel(tr("Quietest channel: –"), tr(
             "Channel with the smallest share of time when the level within ±10 MHz of its centre\n"
             "is more than 10 dB above the noise floor (ties: lower average level).\n"
             "Marked with a white frame in the channel strip of the Real-time View."))
@@ -1346,6 +1803,14 @@ class MainWindow(QMainWindow):
         h.addWidget(self.range_box)
 
         h.addStretch(1)
+        self.lbl_rec = QLabel("")
+        self.lbl_rec.setStyleSheet("color:#c00000; font-weight:bold;")
+        self.lbl_rec.hide()
+        h.addWidget(self.lbl_rec)
+        self.btn_rec = QPushButton(tr("● Record"))
+        self.btn_rec.setToolTip(tr("Start / stop recording the incoming data to a .dat file (F9)"))
+        self.btn_rec.clicked.connect(self.toggle_recording)
+        h.addWidget(self.btn_rec)
         btn_find = QPushButton(tr("Best frequency…"))
         btn_find.setToolTip(tr("Finds the quietest centre frequency for a 5/10/20/40 MHz link (Ctrl+B)"))
         btn_find.clicked.connect(self.show_finder)
@@ -1435,6 +1900,8 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         self._act(m_file, tr("D&emo (simulated data)"), lambda: self.start("demo", None))
         self._act(m_file, tr("&Play recording…"), self._menu_replay, "Ctrl+O")
+        self.act_rec = self._act(m_file, tr("Start &recording"), self.toggle_recording, "F9")
+        self._act(m_file, tr("Sa&ve collected data as recording…"), self.save_collected_dialog, "Ctrl+Shift+S")
         self._act(m_file, tr("Open debug &log folder"), self.open_log_dir)
         m_file.addSeparator()
         self._act(m_file, tr("&Save image…"), self.save_png_dialog, "Ctrl+S")
@@ -1499,6 +1966,7 @@ class MainWindow(QMainWindow):
         QSettings("AirViewer", "AirViewer").setValue("language", i18n.language())
         conn = self.last_conn if self.source else None
         log_visible = self.log_dialog.isVisible()
+        finder_visible = self.finder_dialog is not None and self.finder_dialog.isVisible()
         self.stop_source()
         self._save_window_state()
         win = MainWindow()
@@ -1513,6 +1981,8 @@ class MainWindow(QMainWindow):
             win.start(*conn)
         if log_visible:
             win.show_log()
+        if finder_visible:
+            win.show_finder()
         if dialog_state is not None:
             QTimer.singleShot(0, lambda: win.open_connect_dialog(dialog_state, startup))
 
@@ -1529,6 +1999,8 @@ class MainWindow(QMainWindow):
 
     def start(self, kind: str, arg) -> None:
         self.stop_source()
+        rec_folder = ""
+        self._range_hz = None
         self.gen += 1
         sink = BridgeSink(self.bridge, self.gen)
         self.last_conn = (kind, arg)
@@ -1540,7 +2012,8 @@ class MainWindow(QMainWindow):
             cfg: LiveConfig = arg
             stem = f"{re.sub(r'[^0-9A-Za-z.-]', '_', cfg.host)}-{_dt.datetime.now():%Y%m%d-%H%M%S}"
             notes = []
-            for field, prefix, ext in (("record_path", "airview", "dat"), ("debug_path", "airviewer", "log")):
+            rec_folder, cfg = cfg.record_path, dataclasses.replace(cfg, record_path="")
+            for field, prefix, ext in (("debug_path", "airviewer", "log"),):
                 folder = getattr(cfg, field)
                 if not folder:
                     continue
@@ -1572,8 +2045,11 @@ class MainWindow(QMainWindow):
         self.range_box.setEnabled(src.supports_range)
         self.source = src
         src.start()
+        if kind == "live" and rec_folder:
+            self.start_recording(rec_folder)
 
     def stop_source(self) -> None:
+        self.stop_recording()
         if self.source:
             src, self.source = self.source, None
             src.stop()
@@ -1601,6 +2077,10 @@ class MainWindow(QMainWindow):
         if gen != self.gen:
             return
         rng = range_to_mhz(lo, hi)
+        if self._range_hz != (lo, hi):
+            self._range_hz = (lo, hi)
+            if self.recorder:
+                self._rec_write(format_range(lo, hi))
         if self.range_mhz == rng:
             return
         if self.range_mhz is not None:
@@ -1617,6 +2097,8 @@ class MainWindow(QMainWindow):
             return
         self.devcfg = cfg
         self.model.nodata = cfg.get("nodata", NODATA)
+        if self.recorder and cfg.get("raw"):
+            self._rec_write(f"CONFIGURATION: {cfg['raw']}")
         if cfg.get("channels"):
             self._ch_freqs = np.array([c[1] for c in cfg["channels"]], float)
             self._ch_nums = [c[0] for c in cfg["channels"]]
@@ -1695,6 +2177,9 @@ class MainWindow(QMainWindow):
         self.model.add(ts, values)
         self.frame_times.append(time.monotonic())
         self.dirty = True
+        if self.recorder:
+            self._rec_write(format_frame(_nr if _nr is not None else self.model.count, values), ts)
+            self._rec_frames += 1
 
     def _on_log(self, gen, text):
         if gen == self.gen:
@@ -1718,6 +2203,7 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self, gen):
         if gen == self.gen:
+            self.stop_recording()
             self.source = None
             self.range_box.setEnabled(False)
             # po chybě a po dokončeném přehrávání zůstane poslední zpráva
@@ -1790,6 +2276,7 @@ class MainWindow(QMainWindow):
         else:
             fps = 0.0
         self.lbl_fps.setText(f"FPS: {fmt_num(fps, 1)}")
+        self._update_rec_label()
 
     # ------------------------------------------------------------ myš
     def _on_mouse(self, key, pos):
@@ -1831,12 +2318,119 @@ class MainWindow(QMainWindow):
             self.reset_zoom()
 
     # ------------------------------------------------------------ ostatní
+    # ------------------------------------------------------------ nahrávání
+    def _source_name(self) -> str:
+        kind, arg = self.last_conn if self.last_conn else ("demo", None)
+        if kind == "live":
+            name = arg.host
+        elif kind == "replay":
+            name = os.path.splitext(os.path.basename(arg[0]))[0]
+        else:
+            name = "demo"
+        return re.sub(r"[^0-9A-Za-z.-]", "_", name)
+
+    def _record_folder(self) -> str:
+        return QSettings("AirViewer", "AirViewer").value("record_dir", default_record_dir()) or default_record_dir()
+
+    def toggle_recording(self):
+        if self.recorder:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def start_recording(self, folder: str | None = None) -> bool:
+        """Začne zapisovat příchozí snímky do nového souboru .dat ve složce nahrávek."""
+        if self.recorder:
+            return True
+        if not self.source:
+            QMessageBox.information(self, "AirViewer", tr("Connect to a device (or start the demo) first – "
+                                                          "recording saves the incoming data."))
+            return False
+        folder = folder or self._record_folder()
+        path = os.path.join(folder, f"airview-{self._source_name()}-{_dt.datetime.now():%Y%m%d-%H%M%S}.dat")
+        try:
+            os.makedirs(folder, exist_ok=True)
+            self.recorder = Recorder(path)
+        except OSError as exc:
+            self.recorder = None
+            QMessageBox.warning(self, "AirViewer", tr("Cannot create a file in folder {folder}: {exc}",
+                                                      folder=folder, exc=exc))
+            return False
+        self._rec_frames = 0
+        self._rec_t0 = time.monotonic()
+        if self.devcfg.get("raw"):
+            self._rec_write(f"CONFIGURATION: {self.devcfg['raw']}")
+        if self._range_hz:
+            self._rec_write(format_range(*self._range_hz))
+        self.log_dialog.append(tr("Recording data to {path}", path=path))
+        self.statusBar().showMessage(tr("Recording data to {path}", path=path))
+        self._update_rec_label()
+        return True
+
+    def stop_recording(self) -> None:
+        rec, self.recorder = self.recorder, None
+        if rec is None:
+            return
+        try:
+            rec.close()
+        except OSError:
+            pass
+        msg = tr("Recording saved: {path} ({n} frames)", path=rec.path, n=self._rec_frames)
+        self.log_dialog.append(msg)
+        self.statusBar().showMessage(msg)
+        self._update_rec_label()
+
+    def _rec_write(self, line: str, ts: float | None = None) -> None:
+        try:
+            self.recorder.write(line, ts)
+        except OSError as exc:
+            path = self.recorder.path
+            self.recorder = None
+            self._update_rec_label()
+            msg = tr("Recording stopped – writing to {path} failed: {exc}", path=path, exc=exc)
+            self.log_dialog.append(msg)
+            self.statusBar().showMessage(msg)
+
+    def _update_rec_label(self) -> None:
+        on = self.recorder is not None
+        self.btn_rec.setText(tr("■ Stop recording") if on else tr("● Record"))
+        self.act_rec.setText(tr("Stop &recording") if on else tr("Start &recording"))
+        self.lbl_rec.setVisible(on)
+        if on:
+            secs = int(time.monotonic() - self._rec_t0)
+            self.lbl_rec.setText(tr("● REC {t} · {n} frames", t=f"{secs // 60}:{secs % 60:02d}",
+                                    n=fmt_num(self._rec_frames)))
+            self.lbl_rec.setToolTip(self.recorder.path)
+
+    def save_collected_dialog(self):
+        m = self.model
+        if m.n == 0 or self.range_mhz is None:
+            QMessageBox.information(self, "AirViewer", tr("No data collected yet."))
+            return
+        rows, ts = m.waterfall()
+        name = f"airview-{self._source_name()}-{_dt.datetime.now():%Y%m%d-%H%M%S}.dat"
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save collected data as recording"),
+                                              os.path.join(self._record_folder(), name),
+                                              tr("airView recordings (*.dat)"))
+        if not path:
+            return
+        try:
+            n = save_frames(path, rows, ts, self.devcfg.get("raw"),
+                            self._range_hz or (self.range_mhz[0] * 1e6, self.range_mhz[1] * 1e6))
+        except OSError as exc:
+            QMessageBox.warning(self, "AirViewer", tr("The recording could not be saved: {exc}", exc=exc))
+            return
+        span = float(ts[-1] - ts[0]) if len(ts) > 1 else 0.0
+        msg = tr("Saved {n} frames ({t}) to {path}", n=n, t=fmt_duration(span), path=path)
+        self.log_dialog.append(msg)
+        self.statusBar().showMessage(msg)
+
     def show_finder(self):
         if self.finder_dialog is None:
             self.finder_dialog = FinderDialog(self)
-        self.finder_dialog.show()
+        self.finder_dialog.show()                  # při zobrazení se sám přepočítá
         self.finder_dialog.raise_()
-        self.finder_dialog.refresh(force=True)
+        self.finder_dialog.activateWindow()
 
     def set_highlight(self, span: tuple[float, float] | None) -> None:
         """Zvýrazní pásmo (od, do MHz) ve všech třech grafech; None = zrušit."""

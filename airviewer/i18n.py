@@ -154,6 +154,23 @@ CS: dict[str, str] = {
     "{lvl} dBm: {n} hits": "{lvl} dBm: {n} zásahů",
     "channel {ch} ±10 MHz: busy {occ} %, average {avg} dBm, max {mx} dBm":
         "kanál {ch} ±10 MHz: vytížení {occ} %, průměr {avg} dBm, max {mx} dBm",
+    "● Record": "● Nahrávat",
+    "■ Stop recording": "■ Zastavit nahrávání",
+    "Start / stop recording the incoming data to a .dat file (F9)":
+        "Spustí / zastaví nahrávání příchozích dat do souboru .dat (F9)",
+    "Start &recording": "Spustit &nahrávání",
+    "Stop &recording": "Zastavit &nahrávání",
+    "Sa&ve collected data as recording…": "&Uložit nasbíraná data jako nahrávku…",
+    "Save collected data as recording": "Uložit nasbíraná data jako nahrávku",
+    "airView recordings (*.dat)": "Nahrávky airView (*.dat)",
+    "Connect to a device (or start the demo) first – recording saves the incoming data.":
+        "Nejdřív se připojte k zařízení (nebo spusťte demo) – nahrávají se příchozí data.",
+    "Recording saved: {path} ({n} frames)": "Nahrávka uložena: {path} ({n} snímků)",
+    "Recording stopped – writing to {path} failed: {exc}": "Nahrávání zastaveno – zápis do {path} selhal: {exc}",
+    "● REC {t} · {n} frames": "● REC {t} · {n} snímků",
+    "No data collected yet.": "Zatím nejsou nasbíraná žádná data.",
+    "The recording could not be saved: {exc}": "Nahrávku se nepodařilo uložit: {exc}",
+    "Saved {n} frames ({t}) to {path}": "Uloženo {n} snímků ({t}) do {path}",
     "&Best frequency finder…": "&Hledání nejlepší frekvence…",
     "Best frequency…": "Nejlepší frekvence…",
     "Finds the quietest centre frequency for a 5/10/20/40 MHz link (Ctrl+B)":
@@ -166,39 +183,57 @@ CS: dict[str, str] = {
     "1 stream (1×1)": "1 proud (1×1)",
     "2 streams (2×2 MIMO)": "2 proudy (2×2 MIMO)",
     "Channel width:": "Šířka kanálu:",
-    "Your link signal:": "Signál spoje:",
+    "Link signal:": "Signál spoje:",
     "Radio:": "Rádio:",
+    "Best: {f} MHz{ch}": "Nejlepší: {f} MHz{ch}",
+    "Best: –": "Nejlepší: –",
     "Centre frequency (MHz)": "Střední frekvence (MHz)",
-    "Interference and noise in the channel": "Rušení a šum v kanálu",
+    "Interference and noise in a {w} MHz channel": "Rušení a šum v kanálu {w} MHz",
     "90 % of time below": "90 % času pod",
-    "Median": "Medián",
+    "Typical (median)": "Běžně (medián)",
     "Noise": "Šum",
-    "Centre (MHz)": "Střed (MHz)",
+    "Best non-overlapping {w} MHz channels": "Nejlepší nepřekrývající se kanály {w} MHz",
+    "Above noise (dB):": "Nad šumem (dB):",
+    "Centre": "Střed",
     "Channel": "Kanál",
+    "Interference\n90 % below": "Rušení\n90 % pod",
     "Busy": "Vytížení",
-    "90 % below": "90 % pod",
-    "Max": "Max",
-    "SINR typ. / 90 %": "SINR běžně / 90 %",
-    "Est. rate typ. / 90 %": "Odhad rychlosti běžně / 90 %",
+    "SINR\n90 % of time": "SINR\n90 % času",
+    "Est. rate\n90 % of time": "Rychlost\n90 % času",
+    "Interference plus noise in the channel stays below this level 90 % of the time.\n"
+    "The list is sorted by it.":
+        "Rušení a šum v kanálu jsou 90 % času pod touto úrovní.\n"
+        "Podle ní je seznam seřazený.",
+    "Share of time when the level in the channel is more than 3 dB above the noise.":
+        "Podíl času, kdy je úroveň v kanálu o víc než 3 dB nad šumem.",
+    "Your link signal minus the interference level that is not exceeded 90 % of the time.":
+        "Signál spoje mínus úroveň rušení, pod kterou zůstává 90 % času.",
+    "Rough 802.11n PHY rate at that SINR (airMAX M).":
+        "Hrubý odhad rychlosti 802.11n (PHY) při tomto SINR (airMAX M).",
+    "Occupies": "Zabírá",
+    "Peak": "Špička",
+    "Typical": "Běžně",
+    "90 % of time": "90 % času",
+    "Interference": "Rušení",
+    "Above noise": "Nad šumem",
+    "Est. rate": "Rychlost",
+    "Modulation": "Modulace",
     "no link": "spoj nepoběží",
-    "≈ {mbps} Mbit/s (MCS {mcs}, {mod})": "≈ {mbps} Mbit/s (MCS {mcs}, {mod})",
-    "{a} / {b} Mbit/s": "{a} / {b} Mbit/s",
-    "Collecting data… (at least {n} frames are needed and the {w} MHz window must fit into the scanned range)":
-        "Sbírám data… (je potřeba aspoň {n} snímků a okno {w} MHz se musí vejít do skenovaného rozsahu)",
-    "<b>Best for {w} MHz: {f} MHz</b>{ch} – interference and noise in the channel are typically "
-    "{med} dBm and stay below {p90} dBm 90 % of the time (busy {busy} %).<br>"
-    "With your signal {sig} dBm: typically SINR ≈ {s1} dB, {r1}; in the worst 10 % of the time "
-    "SINR ≈ {s2} dB, {r2}.":
-        "<b>Nejlepší pro {w} MHz: {f} MHz</b>{ch} – rušení a šum v kanálu jsou běžně {med} dBm "
-        "a 90 % času zůstávají pod {p90} dBm (vytížení {busy} %).<br>"
-        "S vaším signálem {sig} dBm: běžně SINR ≈ {s1} dB, {r1}; v nejhorších 10 % času "
-        "SINR ≈ {s2} dB, {r2}.",
-    "Based on the last {n} frames ({t}). Centre frequencies in 5 MHz steps, whole channel inside the "
-    "scanned range. Rough estimate – check that the frequency is allowed in your country "
-    "(5,250–5,725 MHz needs DFS).":
-        "Z posledních {n} snímků ({t}). Střední frekvence po 5 MHz, celý kanál uvnitř skenovaného "
-        "rozsahu. Jen hrubý odhad – ověřte, že je frekvence ve vaší zemi povolená "
-        "(5 250–5 725 MHz vyžaduje DFS).",
+    "Selected channel": "Vybraný kanál",
+    "{p} % of the time": "{p} % času",
+    "yes ({lo}–{hi} MHz)": "ano ({lo}–{hi} MHz)",
+    "no": "ne",
+    "Estimate for signal {sig} dBm, {radio}.": "Odhad pro signál {sig} dBm, {radio}.",
+    "Calculating…": "Počítám…",
+    "A {w} MHz channel does not fit into the scanned range.": "Kanál {w} MHz se nevejde do skenovaného rozsahu.",
+    "Waiting for data…": "Čekám na data…",
+    "Collecting data… {n} of {min} frames": "Sbírám data… {n} z {min} snímků",
+    "Last {n} frames ({t}), centre frequencies in 5 MHz steps. Rough estimate – check that the frequency "
+    "is allowed in your country.":
+        "Posledních {n} snímků ({t}), střední frekvence po 5 MHz. Jen hrubý odhad – ověřte, že je frekvence "
+        "ve vaší zemi povolená.",
+    "{f} MHz{ch}: 90 % of time below {p90} dBm, typically {med} dBm, busy {busy} %":
+        "{f} MHz{ch}: 90 % času pod {p90} dBm, běžně {med} dBm, vytížení {busy} %",
     "{n} s": "{n} s",
     "{n} min": "{n} min",
     "{n} h": "{n} h",

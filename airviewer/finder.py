@@ -4,7 +4,8 @@ Pro každou šířku kanálu (5/10/20/40 MHz) a každý střed po 5 MHz, jehož 
 v naskenovaném rozsahu, se ze snímků spočítá výkon v okně (součet binů v mW) a z jeho
 průběhu v čase medián, 90. percentil, maximum a podíl snímků, kdy je v okně rušení
 (výkon víc než 3 dB nad šumem). Kandidáti se řadí podle 90. percentilu – úroveň rušení
-a šumu, pod kterou je okno 90 % času.
+a šumu, pod kterou je okno 90 % času. `distinct()` z nich vybere kanály, které se
+navzájem nepřekrývají – skutečné alternativy místo sousedních středů téhož klidného místa.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ MCS_MOD = ("BPSK 1/2", "QPSK 1/2", "QPSK 3/4", "16-QAM 1/2", "16-QAM 3/4", "64-Q
 RATE_20 = (6.5, 13.0, 19.5, 26.0, 39.0, 52.0, 58.5, 65.0)
 RATE_40 = (13.5, 27.0, 40.5, 54.0, 81.0, 108.0, 121.5, 135.0)
 MIMO_EXTRA_DB = 3.0                     # dva proudy potřebují zhruba o 3 dB víc
+DFS_MHZ = (5250.0, 5725.0)              # 5 GHz s povinným DFS (EU i USA)
 
 
 def grid_anchor(f0: float, f1: float) -> float:
@@ -48,6 +50,27 @@ class Candidate:
     @property
     def hi(self) -> float:
         return self.center + self.width / 2
+
+    @property
+    def excess(self) -> float:
+        """O kolik dB je výkon v okně 90 % času nad šumem (záporné = odhad šumu je trochu vysoko)."""
+        return self.p90 - self.noise
+
+    @property
+    def dfs(self) -> bool:
+        """Kanál zasahuje do pásma s povinným DFS."""
+        return self.lo < DFS_MHZ[1] and self.hi > DFS_MHZ[0]
+
+
+def distinct(cands: list[Candidate]) -> list[Candidate]:
+    """Kandidáti (seřazení od nejlepšího), jejichž kanály se navzájem nepřekrývají.
+
+    Hladově: vezme nejlepší, pak vždy nejlepší další, který nezasahuje do žádného vybraného."""
+    out: list[Candidate] = []
+    for c in cands:
+        if all(c.hi <= o.lo + 1e-6 or c.lo >= o.hi - 1e-6 for o in out):
+            out.append(c)
+    return out
 
 
 @dataclasses.dataclass
