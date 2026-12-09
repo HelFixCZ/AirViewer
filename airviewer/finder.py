@@ -2,8 +2,8 @@
 
 Pro každou šířku kanálu (5/10/20/40 MHz) a každý střed po 5 MHz, jehož celé okno leží
 v naskenovaném rozsahu, se ze snímků spočítá výkon v okně (součet binů v mW) a z jeho
-průběhu v čase medián, 90. percentil, maximum a podíl snímků, kdy je v okně rušení
-(výkon víc než 3 dB nad šumem). Kandidáti se řadí podle 90. percentilu – úroveň rušení
+průběhu v čase medián, 90. percentil a maximum. Vytížení je stejné jako v pásu kanálů
+v Real-time View: podíl vzorků v okně víc než BUSY_DB nad šumovým dnem. Kandidáti se řadí podle 90. percentilu – úroveň rušení
 a šumu, pod kterou je okno 90 % času. `distinct()` z nich vybere kanály, které se
 navzájem nepřekrývají – skutečné alternativy místo sousedních středů téhož klidného místa.
 """
@@ -15,7 +15,7 @@ import numpy as np
 
 WIDTHS = (5.0, 10.0, 20.0, 40.0)        # šířky kanálu airMAX M, MHz
 STEP_MHZ = 5.0                          # airMAX ladí střed po 5 MHz
-BUSY_MARGIN_DB = 3.0                    # rušení ≥ šum → okno „vytížené“
+BUSY_DB = 10.0                          # vzorek o tolik nad šumovým dnem = „vytížený“ (i pás kanálů)
 MIN_FRAMES = 20
 
 # 802.11n (airMAX M): přibližné minimální SNR pro MCS 0–7 a PHY rychlost jednoho proudu (Mbit/s, LGI)
@@ -92,11 +92,14 @@ def estimate_rate(sinr: float, width: float, streams: int) -> Rate | None:
 
 
 def scan(rows: np.ndarray, f0: float, f1: float, floor: float, nodata: float,
+         busy_bins: np.ndarray | None = None, sample_bins: np.ndarray | None = None,
          widths=WIDTHS, step: float = STEP_MHZ, chunk: int = 256) -> dict[float, list[Candidate]]:
     """Vyhodnotí všechna okna; vrátí {šířka: kandidáti seřazení od nejlepšího}.
 
     rows – snímky (čas × biny, dBm), f0–f1 – rozsah binů v MHz, floor – šumové dno
-    na bin (dBm), hodnoty ≤ nodata se počítají jako šum."""
+    na bin (dBm), hodnoty ≤ nodata se počítají jako šum. busy_bins / sample_bins – počty
+    vytížených / platných vzorků v každém binu (SpectrumModel.busy / samples, tedy totéž
+    co pás kanálů); bez nich se spočítají z `rows`."""
     m, n = rows.shape
     out: dict[float, list[Candidate]] = {w: [] for w in widths}
     if m == 0 or n == 0 or f1 <= f0:
@@ -114,6 +117,12 @@ def scan(rows: np.ndarray, f0: float, f1: float, floor: float, nodata: float,
             plan[w] = (centers[keep], a[keep], b[keep])
     if not plan:
         return out
+    if busy_bins is None or sample_bins is None or len(busy_bins) != n or len(sample_bins) != n:
+        valid = rows > nodata
+        busy_bins = (valid & (rows > floor + BUSY_DB)).sum(axis=0)
+        sample_bins = valid.sum(axis=0)
+    busy_cs = np.concatenate(([0], np.cumsum(busy_bins, dtype=np.int64)))
+    samp_cs = np.concatenate(([0], np.cumsum(sample_bins, dtype=np.int64)))
     power = {w: np.empty((m, len(p[0])), np.float64) for w, p in plan.items()}
     floor_mw = 10 ** (floor / 10)
     for s in range(0, m, chunk):
@@ -129,7 +138,7 @@ def scan(rows: np.ndarray, f0: float, f1: float, floor: float, nodata: float,
         med = np.median(pdb, axis=0)
         p90 = np.percentile(pdb, 90, axis=0)
         mx = pdb.max(axis=0)
-        busy = (pdb > noise + BUSY_MARGIN_DB).mean(axis=0)
+        busy = (busy_cs[b] - busy_cs[a]) / np.maximum(samp_cs[b] - samp_cs[a], 1)
         cands = [Candidate(float(c), w, float(md), float(p), float(x), float(bz), float(nz))
                  for c, md, p, x, bz, nz in zip(centers, med, p90, mx, busy, noise)]
         cands.sort(key=lambda c: (round(c.p90, 1), c.busy, c.median))

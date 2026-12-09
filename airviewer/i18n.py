@@ -204,8 +204,10 @@ CS: dict[str, str] = {
     "The list is sorted by it.":
         "Rušení a šum v kanálu jsou 90 % času pod touto úrovní.\n"
         "Podle ní je seznam seřazený.",
-    "Share of time when the level in the channel is more than 3 dB above the noise.":
-        "Podíl času, kdy je úroveň v kanálu o víc než 3 dB nad šumem.",
+    "Share of time when the level in the channel is more than 10 dB above the noise floor\n"
+    "(since the data was last cleared) – the same figure as in the channel strip.":
+        "Podíl času, kdy je úroveň v kanálu o víc než 10 dB nad šumovým dnem\n"
+        "(od posledního vymazání dat) – stejné číslo jako v pásu kanálů.",
     "Your link signal minus the interference level that is not exceeded 90 % of the time.":
         "Signál spoje mínus úroveň rušení, pod kterou zůstává 90 % času.",
     "Rough 802.11n PHY rate at that SINR (airMAX M).":

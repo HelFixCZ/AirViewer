@@ -41,7 +41,7 @@ CUSTOM_RANGE_IDX = next(i for i, p in enumerate(RANGE_PRESETS) if p[1] == -1)
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
 
 PMIN, PMAX = -130.0, -10.0           # rozsah osy dBm (waveform / real-time)
-BUSY_DB = 10.0                       # vzorek o tolik nad šumem = kanál „vytížený“
+BUSY_DB = finder.BUSY_DB             # vzorek o tolik nad šumem = kanál „vytížený“ (i v hledání frekvence)
 CHANNEL_HALF_MHZ = 10.0              # statistika kanálu z okna ±10 MHz (20MHz spoj)
 POWER_LEVELS = (-120.0, -20.0)       # barevná škála waterfallu
 PANEL_BG = "#262626"
@@ -1250,7 +1250,8 @@ class FinderDialog(QDialog):
         tips = ("", "", "",
                 tr("Interference plus noise in the channel stays below this level 90 % of the time.\n"
                    "The list is sorted by it."),
-                tr("Share of time when the level in the channel is more than 3 dB above the noise."),
+                tr("Share of time when the level in the channel is more than 10 dB above the noise floor\n"
+                   "(since the data was last cleared) – the same figure as in the channel strip."),
                 tr("Your link signal minus the interference level that is not exceeded 90 % of the time."),
                 tr("Rough 802.11n PHY rate at that SINR (airMAX M)."))
         t = self.table = QTableWidget(0, len(heads))
@@ -1369,7 +1370,7 @@ class FinderDialog(QDialog):
         rows, ts = m.waterfall()
         if rows.base is not None:                  # pohled do bufferu, do kterého model dál zapisuje
             rows = rows.copy()
-        args = (rows, rng[0], rng[1], m.floor, m.nodata)
+        args = (rows, rng[0], rng[1], m.floor, m.nodata, m.busy.copy(), m.samples.copy())
         self._running = True
         threading.Thread(target=self._scan, args=(self._job, args, (len(rows), float(ts[-1] - ts[0]))),
                          name="finder", daemon=True).start()
