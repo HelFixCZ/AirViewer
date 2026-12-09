@@ -20,6 +20,11 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
   the level within ±10 MHz of the channel centre is more than 10 dB above the noise floor.
 - **Quietest channel** – shown in the top bar and framed in white in the channel strip; hovering
   over a channel shows its busy share, average and maximum.
+- **Best frequency finder** (*Best frequency…* button, Ctrl+B) – for a 5, 10, 20 or 40 MHz link it
+  evaluates every centre frequency in 5 MHz steps (2.4 GHz: on the 2412 + 5k grid) and ranks them by
+  the level that interference plus noise in the channel stays below 90 % of the time. Enter the
+  signal of your link and it estimates the SINR and 802.11n data rate (1×1 or 2×2), typically and in
+  the worst 10 % of the time. The selected frequency is highlighted on all charts.
 - **Frequency range from – to**, both when connecting and while running; band presets are
   provided by the device itself.
 - Channel map – hovering shows frequency, channel and values.

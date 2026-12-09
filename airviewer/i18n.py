@@ -154,6 +154,54 @@ CS: dict[str, str] = {
     "{lvl} dBm: {n} hits": "{lvl} dBm: {n} zásahů",
     "channel {ch} ±10 MHz: busy {occ} %, average {avg} dBm, max {mx} dBm":
         "kanál {ch} ±10 MHz: vytížení {occ} %, průměr {avg} dBm, max {mx} dBm",
+    "&Best frequency finder…": "&Hledání nejlepší frekvence…",
+    "Best frequency…": "Nejlepší frekvence…",
+    "Finds the quietest centre frequency for a 5/10/20/40 MHz link (Ctrl+B)":
+        "Najde nejklidnější střední frekvenci pro spoj 5/10/20/40 MHz (Ctrl+B)",
+    "Best frequency finder – AirViewer": "Hledání nejlepší frekvence – AirViewer",
+    "Signal of your link as airOS shows it (Signal / RSSI).\n"
+    "Used only for the SINR and data-rate estimate.":
+        "Signál vašeho spoje, jak ho ukazuje airOS (Signal / RSSI).\n"
+        "Slouží jen k odhadu SINR a rychlosti.",
+    "1 stream (1×1)": "1 proud (1×1)",
+    "2 streams (2×2 MIMO)": "2 proudy (2×2 MIMO)",
+    "Channel width:": "Šířka kanálu:",
+    "Your link signal:": "Signál spoje:",
+    "Radio:": "Rádio:",
+    "Centre frequency (MHz)": "Střední frekvence (MHz)",
+    "Interference and noise in the channel": "Rušení a šum v kanálu",
+    "90 % of time below": "90 % času pod",
+    "Median": "Medián",
+    "Noise": "Šum",
+    "Centre (MHz)": "Střed (MHz)",
+    "Channel": "Kanál",
+    "Busy": "Vytížení",
+    "90 % below": "90 % pod",
+    "Max": "Max",
+    "SINR typ. / 90 %": "SINR běžně / 90 %",
+    "Est. rate typ. / 90 %": "Odhad rychlosti běžně / 90 %",
+    "no link": "spoj nepoběží",
+    "≈ {mbps} Mbit/s (MCS {mcs}, {mod})": "≈ {mbps} Mbit/s (MCS {mcs}, {mod})",
+    "{a} / {b} Mbit/s": "{a} / {b} Mbit/s",
+    "Collecting data… (at least {n} frames are needed and the {w} MHz window must fit into the scanned range)":
+        "Sbírám data… (je potřeba aspoň {n} snímků a okno {w} MHz se musí vejít do skenovaného rozsahu)",
+    "<b>Best for {w} MHz: {f} MHz</b>{ch} – interference and noise in the channel are typically "
+    "{med} dBm and stay below {p90} dBm 90 % of the time (busy {busy} %).<br>"
+    "With your signal {sig} dBm: typically SINR ≈ {s1} dB, {r1}; in the worst 10 % of the time "
+    "SINR ≈ {s2} dB, {r2}.":
+        "<b>Nejlepší pro {w} MHz: {f} MHz</b>{ch} – rušení a šum v kanálu jsou běžně {med} dBm "
+        "a 90 % času zůstávají pod {p90} dBm (vytížení {busy} %).<br>"
+        "S vaším signálem {sig} dBm: běžně SINR ≈ {s1} dB, {r1}; v nejhorších 10 % času "
+        "SINR ≈ {s2} dB, {r2}.",
+    "Based on the last {n} frames ({t}). Centre frequencies in 5 MHz steps, whole channel inside the "
+    "scanned range. Rough estimate – check that the frequency is allowed in your country "
+    "(5,250–5,725 MHz needs DFS).":
+        "Z posledních {n} snímků ({t}). Střední frekvence po 5 MHz, celý kanál uvnitř skenovaného "
+        "rozsahu. Jen hrubý odhad – ověřte, že je frekvence ve vaší zemi povolená "
+        "(5 250–5 725 MHz vyžaduje DFS).",
+    "{n} s": "{n} s",
+    "{n} min": "{n} min",
+    "{n} h": "{n} h",
     "Quietest channel: –": "Nejklidnější kanál: –",
     "Quietest channel: {ch} ({mhz} MHz, busy {occ} %)": "Nejklidnější kanál: {ch} ({mhz} MHz, vytížení {occ} %)",
     "Channel with the smallest share of time when the level within ±10 MHz of its centre\n"

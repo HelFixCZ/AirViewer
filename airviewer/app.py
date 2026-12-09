@@ -23,11 +23,12 @@ from PySide6.QtGui import (  # noqa: E402
 )
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import __version__, i18n  # noqa: E402
+from . import __version__, finder, i18n  # noqa: E402
 from .i18n import fmt_num, tr  # noqa: E402
 from .protocol import (  # noqa: E402
     NODATA, RANGE_PRESETS, DemoSource, LiveConfig, LiveSource, ReplaySource, Sink,
@@ -68,6 +69,9 @@ COL_CURRENT = QColor(255, 235, 0)
 COL_AVERAGE = QColor(0, 190, 0)
 COL_MAXIMUM = QColor(40, 60, 255)
 COL_CHANNELS = QColor(40, 115, 130)
+COL_FIND_P90 = QColor(255, 160, 40)
+COL_FIND_MED = QColor(60, 200, 170)
+COL_HIGHLIGHT = QColor(255, 255, 255, 38)
 OCC_MAX = 0.4                        # vytížení, při kterém je políčko kanálu úplně červené
 OCC_LUT = _lut([
     (0.00, (40, 115, 130)), (0.12, (70, 140, 110)), (0.30, (190, 175, 35)), (0.60, (225, 115, 30)),
@@ -99,6 +103,14 @@ def decimals_for(step: float) -> int:
         if abs(round(step, dec) - step) < 1e-9:
             return dec
     return 4
+
+
+def fmt_duration(seconds: float) -> str:
+    if seconds < 90:
+        return tr("{n} s", n=f"{seconds:.0f}")
+    if seconds < 5400:
+        return tr("{n} min", n=fmt_num(seconds / 60, 1))
+    return tr("{n} h", n=fmt_num(seconds / 3600, 1))
 
 
 def range_to_mhz(lo: float, hi: float) -> tuple[float, float]:
@@ -955,6 +967,256 @@ class LogDialog(QDialog):
         self.text.appendPlainText(f"[{stamp}] {text}")
 
 
+class FinderDialog(QDialog):
+    """Nejlepší frekvence pro spoj: všechny středy po 5 MHz pro zvolenou šířku kanálu."""
+    TOP = 12
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle(tr("Best frequency finder – AirViewer"))
+        self.resize(900, 640)
+        st = QSettings("AirViewer", "AirViewer")
+        self._results: dict[float, list[finder.Candidate]] = {}
+        self._frames_done = -1
+        self._span = (0, 0.0)
+        self._pinned: float | None = None      # vybraný střed (tabulka / klik do grafu)
+
+        self.cmb_width = QComboBox()
+        for w in finder.WIDTHS:
+            self.cmb_width.addItem(f"{w:g} MHz", w)
+        self.cmb_width.setCurrentIndex(max(0, self.cmb_width.findData(float(st.value("finder_width", 20.0)))))
+        self.sp_signal = QSpinBox()
+        self.sp_signal.setRange(-95, -20)
+        self.sp_signal.setSuffix(" dBm")
+        self.sp_signal.setValue(int(st.value("finder_signal", -65)))
+        self.sp_signal.setToolTip(tr("Signal of your link as airOS shows it (Signal / RSSI).\n"
+                                     "Used only for the SINR and data-rate estimate."))
+        self.cmb_streams = QComboBox()
+        self.cmb_streams.addItem(tr("1 stream (1×1)"), 1)
+        self.cmb_streams.addItem(tr("2 streams (2×2 MIMO)"), 2)
+        self.cmb_streams.setCurrentIndex(max(0, self.cmb_streams.findData(int(st.value("finder_streams", 2)))))
+        self.cmb_width.currentIndexChanged.connect(self._width_changed)
+        self.cmb_streams.currentIndexChanged.connect(self._show)
+        self.sp_signal.valueChanged.connect(self._show)
+
+        top = QHBoxLayout()
+        for label, wdg in ((tr("Channel width:"), self.cmb_width), (tr("Your link signal:"), self.sp_signal),
+                           (tr("Radio:"), self.cmb_streams)):
+            top.addWidget(QLabel(label))
+            top.addWidget(wdg)
+            top.addSpacing(12)
+        top.addStretch(1)
+
+        self.lbl_best = QLabel()
+        self.lbl_best.setWordWrap(True)
+        self.lbl_best.setTextFormat(Qt.TextFormat.RichText)
+
+        self.plot = make_plot(tr("Level (dBm)"), 30)
+        self.plot.getPlotItem().getViewBox().setMouseEnabled(x=False, y=False)
+        self.plot.getPlotItem().setLabel("bottom", tr("Centre frequency (MHz)"), color="#e6e6e6")
+        self.plot.setMinimumHeight(190)
+        self.c_p90 = pg.PlotDataItem(pen=pg.mkPen(COL_FIND_P90, width=1.6), name="p90")
+        self.c_med = pg.PlotDataItem(pen=pg.mkPen(COL_FIND_MED, width=1.2))
+        self.c_noise = pg.PlotDataItem(pen=pg.mkPen(140, 140, 140, style=Qt.PenStyle.DashLine))
+        self.sel_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen(255, 255, 255, 220, width=1.5))
+        for item in (self.c_noise, self.c_med, self.c_p90, self.sel_line):
+            self.plot.addItem(item)
+        self.plot.scene().sigMouseClicked.connect(self._on_plot_click)
+        legend = SeriesLegend([("line", COL_FIND_P90, tr("90 % of time below")), ("line", COL_FIND_MED, tr("Median")),
+                               ("line", QColor(140, 140, 140), tr("Noise"))])
+        legend.setToolTip("")
+        legend.setCursor(Qt.CursorShape.ArrowCursor)
+        legend.toggled.connect(lambda i, on: (self.c_p90, self.c_med, self.c_noise)[i].setVisible(on))
+
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels([
+            "#", tr("Centre (MHz)"), tr("Channel"), tr("Busy"), tr("Median"), tr("90 % below"), tr("Max"),
+            tr("SINR typ. / 90 %"), tr("Est. rate typ. / 90 %")])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._on_select)
+
+        self.lbl_info = QLabel()
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setStyleSheet("color:#606060;")
+        btn_close = QPushButton(tr("Close"))
+        btn_close.clicked.connect(self.close)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.lbl_info, 1)
+        bottom.addWidget(btn_close)
+
+        plot_panel = Panel(tr("Interference and noise in the channel"), legend, self.plot)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(top)
+        lay.addWidget(self.lbl_best)
+        lay.addWidget(plot_panel, 2)
+        lay.addWidget(self.table, 3)
+        lay.addLayout(bottom)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(2000)
+
+    # ------------------------------------------------------------ výpočet
+    def refresh(self, force: bool = False) -> None:
+        m = self.win.model
+        if not force and m.count == self._frames_done:
+            return
+        self._frames_done = m.count
+        rng = self.win.range_mhz
+        if rng is None or m.n == 0 or m.floor is None or m.filled < finder.MIN_FRAMES:
+            self._results = {}
+            self._span = (0, 0.0)
+        else:
+            rows, ts = m.waterfall()
+            self._results = finder.scan(rows, rng[0], rng[1], m.floor, m.nodata)
+            self._span = (len(rows), float(ts[-1] - ts[0]))
+        self._show()
+
+    def _streams(self) -> int:
+        return int(self.cmb_streams.currentData())
+
+    def _rate(self, c: finder.Candidate, level: float) -> finder.Rate | None:
+        return finder.estimate_rate(self.sp_signal.value() - level, c.width, self._streams())
+
+    def _rate_text(self, c: finder.Candidate, level: float) -> str:
+        r = self._rate(c, level)
+        if r is None:
+            return tr("no link")
+        return tr("≈ {mbps} Mbit/s (MCS {mcs}, {mod})", mbps=fmt_num(r.mbps, 0 if r.mbps >= 10 else 1),
+                  mcs=r.mcs, mod=r.modulation)
+
+    def _rate_pair(self, c: finder.Candidate) -> str:
+        vals = []
+        for level in (c.median, c.p90):
+            r = self._rate(c, level)
+            vals.append(fmt_num(r.mbps, 0 if r.mbps >= 10 else 1) if r else "0")
+        return tr("{a} / {b} Mbit/s", a=vals[0], b=vals[1])
+
+    def _show(self) -> None:
+        st = QSettings("AirViewer", "AirViewer")
+        width = float(self.cmb_width.currentData())
+        st.setValue("finder_width", width)
+        st.setValue("finder_signal", self.sp_signal.value())
+        st.setValue("finder_streams", self._streams())
+        cands = self._results.get(width, [])
+        prev = self._pinned
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        if not cands:
+            self.c_p90.setData([], [])
+            self.c_med.setData([], [])
+            self.c_noise.setData([], [])
+            self.sel_line.hide()
+            self.lbl_best.setText(tr("Collecting data… (at least {n} frames are needed and the {w} MHz window "
+                                     "must fit into the scanned range)", n=finder.MIN_FRAMES, w=f"{width:g}"))
+            self.lbl_info.setText("")
+            self.table.blockSignals(False)
+            self.win.set_highlight(None)
+            return
+        by_freq = sorted(cands, key=lambda c: c.center)
+        x = np.array([c.center for c in by_freq])
+        self.c_p90.setData(x, [c.p90 for c in by_freq])
+        self.c_med.setData(x, [c.median for c in by_freq])
+        self.c_noise.setData(x, [c.noise for c in by_freq])
+        lo = min(c.noise for c in by_freq) - 5
+        hi = max(c.p90 for c in by_freq) + 5
+        vb = self.plot.getPlotItem().getViewBox()
+        vb.setXRange(x[0] - width / 2, x[-1] + width / 2, padding=0)
+        vb.setYRange(lo, hi, padding=0)
+
+        best = cands[0]
+        sig = self.sp_signal.value()
+        self.lbl_best.setText(tr(
+            "<b>Best for {w} MHz: {f} MHz</b>{ch} – interference and noise in the channel are typically "
+            "{med} dBm and stay below {p90} dBm 90 % of the time (busy {busy} %).<br>"
+            "With your signal {sig} dBm: typically SINR ≈ {s1} dB, {r1}; in the worst 10 % of the time "
+            "SINR ≈ {s2} dB, {r2}.",
+            w=f"{width:g}", f=fmt_num(best.center), ch=self._ch_text(best.center, " (channel {ch})"),
+            med=fmt_num(best.median, 1), p90=fmt_num(best.p90, 1), busy=fmt_num(best.busy * 100, 1), sig=sig,
+            s1=fmt_num(sig - best.median, 0), r1=self._rate_text(best, best.median),
+            s2=fmt_num(sig - best.p90, 0), r2=self._rate_text(best, best.p90)))
+
+        shown = cands[: self.TOP]
+        if prev is not None and prev not in [c.center for c in shown]:
+            shown.append(next((c for c in cands if c.center == prev), shown[-1]))
+        self.table.setRowCount(len(shown))
+        for r, c in enumerate(shown):
+            vals = [str(cands.index(c) + 1), fmt_num(c.center), self._ch_text(c.center, "{ch}") or "–",
+                    f"{fmt_num(c.busy * 100, 1)} %", f"{fmt_num(c.median, 1)} dBm", f"{fmt_num(c.p90, 1)} dBm",
+                    f"{c.mx:.0f} dBm",
+                    f"{fmt_num(sig - c.median, 0)} / {fmt_num(sig - c.p90, 0)} dB", self._rate_pair(c)]
+            for col, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                item.setData(Qt.ItemDataRole.UserRole, c.center)
+                if col != 2:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(r, col, item)
+        row = next((r for r, c in enumerate(shown) if c.center == prev), 0)
+        self.table.selectRow(row)
+        self.table.blockSignals(False)
+        self._on_select()
+
+        frames, secs = self._span
+        self.lbl_info.setText(tr(
+            "Based on the last {n} frames ({t}). Centre frequencies in 5 MHz steps, whole channel inside the "
+            "scanned range. Rough estimate – check that the frequency is allowed in your country "
+            "(5,250–5,725 MHz needs DFS).", n=frames, t=fmt_duration(secs)))
+
+    def _ch_text(self, f: float, fmt: str) -> str:
+        ch = channel_of(f)
+        return tr(fmt, ch=ch) if ch is not None else ""
+
+    def _selected(self) -> float | None:
+        items = self.table.selectedItems()
+        return items[0].data(Qt.ItemDataRole.UserRole) if items else None
+
+    def _width_changed(self) -> None:
+        self._pinned = None
+        self._show()
+
+    def _on_select(self) -> None:
+        f = self._selected()
+        if f is None:
+            return
+        self._pinned = f
+        width = float(self.cmb_width.currentData())
+        self.sel_line.setPos(f)
+        self.sel_line.show()
+        self.win.set_highlight((f - width / 2, f + width / 2))
+
+    def _on_plot_click(self, ev) -> None:
+        vb = self.plot.getPlotItem().getViewBox()
+        cands = self._results.get(float(self.cmb_width.currentData()), [])
+        if not cands or not vb.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        fx = vb.mapSceneToView(ev.scenePos()).x()
+        self._pinned = min(cands, key=lambda c: abs(c.center - fx)).center
+        self._show()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.timer.start(2000)
+        self.refresh(force=True)
+
+    def closeEvent(self, ev):
+        self.timer.stop()
+        self.win.set_highlight(None)
+        super().closeEvent(ev)
+
+    def reject(self):
+        self.timer.stop()
+        self.win.set_highlight(None)
+        super().reject()
+
+
 # --------------------------------------------------------------------------- #
 #  Hlavní okno
 # --------------------------------------------------------------------------- #
@@ -999,6 +1261,8 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self._had_error = False
         self.log_dialog = LogDialog(self)
+        self.finder_dialog: FinderDialog | None = None
+        self._highlights: list[pg.LinearRegionItem] = []
 
         self._build_ui()
         self._build_menu()
@@ -1082,6 +1346,10 @@ class MainWindow(QMainWindow):
         h.addWidget(self.range_box)
 
         h.addStretch(1)
+        btn_find = QPushButton(tr("Best frequency…"))
+        btn_find.setToolTip(tr("Finds the quietest centre frequency for a 5/10/20/40 MHz link (Ctrl+B)"))
+        btn_find.clicked.connect(self.show_finder)
+        h.addWidget(btn_find)
         self.btn_reset = QPushButton(tr("Clear data"))
         self.btn_reset.setToolTip(tr("Clears the waterfall, histogram, average and maximum"))
         self.btn_reset.clicked.connect(self.reset_data)
@@ -1182,6 +1450,7 @@ class MainWindow(QMainWindow):
         m_view.addSeparator()
         self._act(m_view, tr("&Reset zoom"), self.reset_zoom, "Ctrl+0")
         self._act(m_view, tr("&Clear data"), self.reset_data, "Ctrl+R")
+        self._act(m_view, tr("&Best frequency finder…"), self.show_finder, "Ctrl+B")
         m_view.addSeparator()
         self._act(m_view, tr("Communication &log…"), self.show_log, "Ctrl+L")
         m_view.addSeparator()
@@ -1562,6 +1831,30 @@ class MainWindow(QMainWindow):
             self.reset_zoom()
 
     # ------------------------------------------------------------ ostatní
+    def show_finder(self):
+        if self.finder_dialog is None:
+            self.finder_dialog = FinderDialog(self)
+        self.finder_dialog.show()
+        self.finder_dialog.raise_()
+        self.finder_dialog.refresh(force=True)
+
+    def set_highlight(self, span: tuple[float, float] | None) -> None:
+        """Zvýrazní pásmo (od, do MHz) ve všech třech grafech; None = zrušit."""
+        if span is None:
+            for item in self._highlights:
+                item.hide()
+            return
+        if not self._highlights:
+            for pw in self.plots.values():
+                item = pg.LinearRegionItem(movable=False, brush=pg.mkBrush(COL_HIGHLIGHT),
+                                           pen=pg.mkPen(255, 255, 255, 160))
+                item.setZValue(8)
+                pw.addItem(item, ignoreBounds=True)
+                self._highlights.append(item)
+        for item in self._highlights:
+            item.setRegion(span)
+            item.show()
+
     def show_log(self):
         self.log_dialog.show()
         self.log_dialog.raise_()
@@ -1603,6 +1896,8 @@ class MainWindow(QMainWindow):
         self.stop_source()
         self._save_window_state()
         self.log_dialog.hide()
+        if self.finder_dialog is not None:
+            self.finder_dialog.close()
         super().closeEvent(ev)
 
 
