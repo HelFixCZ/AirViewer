@@ -463,6 +463,18 @@ def ask_replay(parent) -> tuple[str, float] | None:
     return path, REPLAY_SPEEDS[labels.index(label)][1]
 
 
+PROJECT_URL = "https://github.com/HelFixCZ/AirViewer"
+
+
+def show_about(parent) -> None:
+    QMessageBox.about(parent, tr("About"), tr(
+        "<b>AirViewer {version}</b><br>"
+        "Replacement for the Ubiquiti airView Java client for airMAX devices (airOS 5.x / 6.x).<br><br>"
+        "Protocol based on the <i>py-ubnt-airviewer</i> project (AnyWi Technologies, BSD license).<br>"
+        "Recordings (.dat) are compatible with py-ubnt-airviewer.", version=__version__)
+        + f'<br><br><a href="{PROJECT_URL}">{PROJECT_URL}</a>')
+
+
 class ConnectDialog(QDialog):
     def __init__(self, parent=None, state: dict | None = None):
         super().__init__(parent)
@@ -604,6 +616,9 @@ class ConnectDialog(QDialog):
         btn_demo.clicked.connect(self._demo)
         btn_replay = QPushButton(tr("Play recording…"))
         btn_replay.clicked.connect(self._replay)
+        btn_about = QPushButton(tr("About…"))
+        btn_about.setAutoDefault(False)
+        btn_about.clicked.connect(lambda: show_about(self))
         btn_cancel = QPushButton(tr("Cancel"))
         btn_cancel.clicked.connect(self.reject)
         self.btn_connect = QPushButton(tr("Connect"))
@@ -613,6 +628,7 @@ class ConnectDialog(QDialog):
         buttons.addWidget(btn_demo)
         buttons.addWidget(btn_replay)
         buttons.addStretch(1)
+        buttons.addWidget(btn_about)
         buttons.addWidget(btn_cancel)
         buttons.addWidget(self.btn_connect)
 
@@ -1417,11 +1433,7 @@ class MainWindow(QMainWindow):
             "F5 – reconnect with the same settings"))
 
     def _about(self):
-        QMessageBox.about(self, tr("About"), tr(
-            "<b>AirViewer {version}</b><br>"
-            "Replacement for the Ubiquiti airView Java client for airMAX devices (airOS 5.x / 6.x).<br><br>"
-            "Protocol based on the <i>py-ubnt-airviewer</i> project (AnyWi Technologies, BSD license).<br>"
-            "Recordings (.dat) are compatible with py-ubnt-airviewer.", version=__version__))
+        show_about(self)
 
     def _save_window_state(self):
         st = QSettings("AirViewer", "AirViewer")

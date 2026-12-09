@@ -85,6 +85,7 @@ CS: dict[str, str] = {
         "Po odpojení AirVieweru se zařízení obvykle do ~10 s vrátí do běžného provozu.",
     "Simulated data without a device": "Simulovaná data bez zařízení",
     "Play recording…": "Přehrát záznam…",
+    "About…": "O aplikaci…",
     "Cancel": "Zrušit",
     "Connect": "Připojit",
     "The range is read from the device (min. – max.)": "Rozsah se zjistí ze zařízení (min. – max.)",
