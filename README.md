@@ -27,7 +27,8 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
   evaluates every centre frequency in 5 MHz steps (2.4 GHz: on the 2412 + 5k grid) and ranks them by
   the level that interference plus noise in the channel stays below 90 % of the time. The chart shows
   that level across the band next to the median and the noise floor; the strip under it and the list
-  next to it show the best non-overlapping channels, coloured by how far they rise above the noise.
+  below it show the best non-overlapping channels, coloured by how far they rise above the noise
+  (details of the selected channel are next to the list).
   Enter the signal of your link and it estimates the SINR and 802.11n data rate (1×1 or 2×2),
   typically and in the worst 10 % of the time. Pick a channel in the list or click it in the chart;
   it is highlighted on all charts of the main window too. Only channels that lie entirely inside
@@ -47,7 +48,9 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
   full text is in its tooltip; while the connection is up it keeps running across a reconnect with
   `F5` – a connection that ends with an error stops it), and the data
   already collected can be saved as a recording afterwards (*File → Save collected data as
-  recording…*).
+  recording…*). Only the last 3000 frames are kept in memory and saved this way – about 50 minutes
+  of a full 5 GHz sweep, only a few minutes with a narrow range; use *● Record* (`F9`) for longer
+  sessions. A recording that received no frame at all (e.g. a connection that failed) is not kept.
 - Debug log of all communication with the device (password excluded).
 - English and Czech user interface, switchable at any time.
 
@@ -133,7 +136,11 @@ AirViewer.exe [--host IP] [--user ubnt] [--password PASSWORD] [--range 5150-5875
               [--record FOLDER] [--no-debug-log] [--lang en|cs]
 AirViewer.exe --demo
 AirViewer.exe --replay recording.dat [--speed 10]
+AirViewer.exe recording.dat
 ```
+
+A `.dat` file dropped onto `AirViewer.exe` (or opened with it via *Open with*) is played back at
+10× speed. `--help` and mistakes in the parameters are shown in a message window.
 
 Without parameters, the login dialog opens. A password given on the command line is visible
 in the process list – prefer entering it in the dialog.
@@ -162,6 +169,12 @@ the device's IP and MAC address.
 - **The device returned to AP mode** – the airView server on the device exits when the client
   sends nothing for a longer time. In that case AirViewer starts it again (at most 3 times in a
   row without new data).
+- **Proxy** – AirViewer always talks to the device directly; a proxy set in Windows or in the
+  `HTTP_PROXY` / `HTTPS_PROXY` variables is not used (the device is on the local network and the
+  airView port needs a direct connection anyway).
+- **"An internal error occurred"** – a bug in AirViewer; the window keeps running. The details
+  are in the communication log (*View → Communication log*) and, during a connection with *Save
+  debug log* on, also in the debug log – please include them when reporting the problem.
 
 ## How it works
 
@@ -244,6 +257,8 @@ advanced settings. The simulator can also mimic faults of the real device – `-
 ```text
 airviewer/protocol.py   device communication, data simulator, recording playback
 airviewer/app.py        GUI (PySide6 + pyqtgraph)
+airviewer/finder.py     best frequency finder (computation)
+airviewer/i18n.py       translations (English → Czech)
 run.py                  entry point
 build.ps1               EXE build (PyInstaller)
 tools/fake_device.py    device simulator for testing

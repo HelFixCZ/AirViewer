@@ -31,6 +31,27 @@ def tr(text: str, /, **kw) -> str:
     return text.format(**kw) if kw else text
 
 
+def trn(text: str, count: int, /, **kw) -> str:
+    """Jako `tr()`, ale s tvarem podle počtu `count` (1 snímek / 2 snímky / 5 snímků).
+
+    `text` je anglický tvar pro víc kusů, ostatní tvary jsou v PLURALS; počet bývá
+    v poli {n} (v textu může být naformátovaný – fmt_num)."""
+    return _plural(text, count).format(**kw)
+
+
+def _plural(text: str, count, lang: str | None = None) -> str:
+    one, cs1, cs2, cs5 = PLURALS[text]
+    if (lang or _lang) == "cs":
+        return cs1 if count == 1 else cs2 if count in (2, 3, 4) else cs5
+    return one if count == 1 else text
+
+
+def _parse_count(value: str, lang: str):
+    """Počet z textu (5,470 / 5 470) v jazyce `lang`; None = není celé číslo."""
+    num = value.replace(",", "") if lang == "en" else value.replace(NBSP, "").replace(" ", "")
+    return int(num) if num.isdigit() else None
+
+
 _FIELD = re.compile(r"\{(\w+)(?:![rsa])?(?::[^{}]*)?\}")
 _PATTERNS: list | None = None
 _NUM = {   # čísla z fmt_num (a desetinná z formátu :g / :.1f) v jazyce, ze kterého se překládá
@@ -46,6 +67,9 @@ _NUMERIC_FIELDS = {"a", "b", "lo", "hi", "dlo", "dhi", "n", "t", "s", "f", "mhz"
 def _renumber(value: str) -> str:
     """Číslo zapsané v druhém jazyce (5,470 / 5 470 / 2.5 / 2,5) převede do aktuálního."""
     src = "en" if _lang == "cs" else "cs"
+    unit = re.fullmatch(r"(.+?)( (?:s|min|h))", value)          # doba z fmt_duration („1.7 h“)
+    if unit:
+        return _renumber(unit.group(1)) + unit.group(2)
     if not _NUM[src].fullmatch(value):
         return value
     num = value.replace(",", "") if src == "en" else value.replace(NBSP, "").replace(",", ".")
@@ -61,7 +85,12 @@ def _pattern(template: str):
     for m in _FIELD.finditer(template):
         parts.append(re.escape(template[pos:m.start()]))
         name = m.group(1)
-        parts.append(f"(?P={name})" if name in names else f"(?P<{name}>.+?)")
+        if name in names:
+            parts.append(f"(?P={name})")
+        elif name == "n":                          # počet: jen číslo (cesta před ním může mít „ (“)
+            parts.append(r"(?P<n>-?\d[\d,.\xa0 ]*)")
+        else:
+            parts.append(f"(?P<{name}>.+?)")
         names.add(name)
         pos = m.end()
     literal = _FIELD.sub("", template)
@@ -82,22 +111,28 @@ def retranslate(text: str, _depth: int = 0) -> str:
         return text
     if _PATTERNS is None:
         _PATTERNS = []
-        for en, cs in CS.items():
-            for src in (en, cs):
+        sources = [(en, ((en, "en"), (cs, "cs")), en == cs, False) for en, cs in CS.items()]
+        sources += [(en, ((en, "en"), (one, "en"), (cs1, "cs"), (cs2, "cs"), (cs5, "cs")), False, True)
+                    for en, (one, cs1, cs2, cs5) in PLURALS.items()]
+        for en, forms, same, plural in sources:
+            for src, lang in forms:
                 # víceřádkové šablony (chyby) se ukazují i jen prvním řádkem („Chyba: …“)
                 for first, part in ((False, src), (True, src.split("\n", 1)[0])):
                     if first and part == src:
                         continue
                     rx = _pattern(part)
                     if rx is not None:
-                        lang = "en" if src is en else "cs"
-                        _PATTERNS.append((len(_FIELD.sub("", part)), rx, en, first, lang, en == cs))
+                        _PATTERNS.append((len(_FIELD.sub("", part)), rx, en, first, lang, same, plural))
         _PATTERNS.sort(key=lambda p: -p[0])           # nejdelší pevný text první (nejpřesnější)
-    for _, rx, en, first, lang, same in _PATTERNS:
+    for _, rx, en, first, lang, same, plural in _PATTERNS:
         m = rx.fullmatch(text)
         if m is None:
             continue
-        target = CS.get(en, en) if _lang == "cs" else en
+        if plural:
+            count = _parse_count(m.group("n"), lang) if "n" in m.groupdict() else None
+            target = _plural(en, 5 if count is None else count)
+        else:
+            target = CS.get(en, en) if _lang == "cs" else en
         if first:
             target = target.split("\n", 1)[0]
         values = m.groupdict()
@@ -200,7 +235,7 @@ CS: dict[str, str] = {
     "&Reconnect": "Připojit &znovu",
     "&Disconnect": "&Odpojit",
     "D&emo (simulated data)": "&Demo (simulovaná data)",
-    "&Play recording…": "Přehrát &záznam…",
+    "&Play recording…": "Pře&hrát záznam…",
     "Open debug &log folder": "Otevřít složku s &ladicími logy",
     "&Save image…": "&Uložit obrázek…",
     "E&xit": "&Konec",
@@ -208,10 +243,10 @@ CS: dict[str, str] = {
     "&Reset zoom": "&Obnovit přiblížení",
     "&Clear data": "&Vymazat data",
     "Communication &log…": "&Log komunikace…",
-    "&Language": "&Jazyk",
+    "Lan&guage": "&Jazyk",
     "&Help": "&Nápověda",
     "&Controls": "&Ovládání",
-    "&About": "&O aplikaci",
+    "&About": "O &aplikaci",
     "Device: …": "Zařízení: …",
     "Cannot create a file in folder {folder}: {exc}": "Soubor ve složce {folder} nelze vytvořit: {exc}",
     "=== Connecting to {host} ===": "=== Připojuji k {host} ===",
@@ -231,7 +266,6 @@ CS: dict[str, str] = {
     "Connect…": "Připojit…",
     " (channel {ch})": " (kanál {ch})",
     "current {cur} / average {avg} / max {mx} dBm": "aktuální {cur} / průměr {avg} / max {mx} dBm",
-    "{lvl} dBm: {n} hits": "{lvl} dBm: {n} zásahů",
     "channel {ch} ±10 MHz: busy {occ} %, average {avg} dBm, max {mx} dBm":
         "kanál {ch} ±10 MHz: vytížení {occ} %, průměr {avg} dBm, max {mx} dBm",
     "● Record": "● Nahrávat",
@@ -244,33 +278,41 @@ CS: dict[str, str] = {
         "Rozsah {lo:g}–{hi:g} MHz je mimo toto zařízení ({dlo:g}–{dhi:g} MHz) – skenuji celý rozsah zařízení",
     "Range {lo:g}–{hi:g} MHz limited to {a:g}–{b:g} MHz (device range)":
         "Rozsah {lo:g}–{hi:g} MHz omezen na {a:g}–{b:g} MHz (rozsah zařízení)",
-    "Frame {nr} has {n} values instead of {m} (damaged line?) – skipped":
-        "Snímek {nr} má {n} hodnot místo {m} (poškozený řádek?) – přeskočen",
     "The last line of the recording is incomplete – skipped":
-        "Poslední řádek nahrávky je neúplný – přeskočen",
+        "Poslední řádek záznamu je neúplný – přeskočen",
     "The recording ends with a range change without data – skipped":
-        "Nahrávka končí změnou rozsahu bez dat – přeskočena",
+        "Záznam končí změnou rozsahu bez dat – ta se přeskočí",
     "The only frame of the recording has no line end – it may be incomplete":
-        "Jediný snímek nahrávky nemá konec řádku – nemusí být celý",
+        "Jediný snímek záznamu nemá konec řádku – nemusí být celý",
     "The device is not responding – the new range is set on a new connection":
         "Zařízení neodpovídá – nový rozsah se nastaví na novém spojení",
     "The debug log could not be written ({exc}) – it is switched off for this connection":
         "Do ladicího logu nelze zapisovat ({exc}) – pro toto připojení je vypnutý",
     "Start / stop recording the incoming data to a .dat file (F9)":
         "Spustí / zastaví nahrávání příchozích dat do souboru .dat (F9)",
-    "Start &recording": "Spustit &nahrávání",
-    "Stop &recording": "Zastavit &nahrávání",
-    "Sa&ve collected data as recording…": "&Uložit nasbíraná data jako nahrávku…",
-    "Save collected data as recording": "Uložit nasbíraná data jako nahrávku",
-    "airView recordings (*.dat)": "Nahrávky airView (*.dat)",
+    "S&tart recording": "Spustit &nahrávání",
+    "S&top recording": "Zastavit &nahrávání",
+    "Sa&ve collected data as recording…": "Uložit nasbí&raná data jako záznam…",
+    "Save collected data as recording": "Uložit nasbíraná data jako záznam",
+    "airView recordings (*.dat)": "Záznamy airView (*.dat)",
     "Connect to a device (or start the demo) first – recording saves the incoming data.":
-        "Nejdřív se připojte k zařízení (nebo spusťte demo) – nahrávají se příchozí data.",
-    "Recording saved: {path} ({n} frames)": "Nahrávka uložena: {path} ({n} snímků)",
+        "Nejdřív se připoj k zařízení (nebo spusť demo) – nahrávají se příchozí data.",
+    "INTERNAL ERROR – please report it together with this log:\n{text}":
+        "VNITŘNÍ CHYBA – nahlas ji prosím i s tímto logem:\n{text}",
+    "An internal error occurred. AirViewer keeps running, but part of the window may not have been "
+    "updated.\nDetails are in the communication log (View → Communication log).":
+        "Došlo k vnitřní chybě. AirViewer běží dál, ale část okna se možná neaktualizovala.\n"
+        "Podrobnosti jsou v logu komunikace (Zobrazení → Log komunikace).",
+    "expected FROM-TO in MHz, e.g. 5150-5875": "očekává se OD-DO v MHz, např. 5150-5875",
+    "recording to play back (the same as --replay; also when a .dat file is dropped onto AirViewer.exe)":
+        "záznam k přehrání (totéž jako --replay; také když se soubor .dat přetáhne na AirViewer.exe)",
+    "FILE cannot be combined with --replay or --demo": "SOUBOR nejde kombinovat s --replay ani --demo",
+    "Cannot open the recording {path}: {msg}": "Záznam {path} nelze otevřít: {msg}",
+    "Recording discarded – no frames were received ({path})":
+        "Záznam zahozen – nepřišel žádný snímek ({path})",
     "Recording stopped – writing to {path} failed: {exc}": "Nahrávání zastaveno – zápis do {path} selhal: {exc}",
-    "● REC {t} · {n} frames": "● REC {t} · {n} snímků",
     "No data collected yet.": "Zatím nejsou nasbíraná žádná data.",
-    "The recording could not be saved: {exc}": "Nahrávku se nepodařilo uložit: {exc}",
-    "Saved {n} frames ({t}) to {path}": "Uloženo {n} snímků ({t}) do {path}",
+    "The recording could not be saved: {exc}": "Záznam se nepodařilo uložit: {exc}",
     "&Best frequency finder…": "&Hledání nejlepší frekvence…",
     "Best frequency…": "Nejlepší frekvence…",
     "Finds the quietest centre frequency for a 5/10/20/40 MHz link (Ctrl+B)":
@@ -278,7 +320,7 @@ CS: dict[str, str] = {
     "Best frequency finder – AirViewer": "Hledání nejlepší frekvence – AirViewer",
     "Signal of your link as airOS shows it (Signal / RSSI).\n"
     "Used only for the SINR and data-rate estimate.":
-        "Signál vašeho spoje, jak ho ukazuje airOS (Signal / RSSI).\n"
+        "Signál tvého spoje, jak ho ukazuje airOS (Signal / RSSI).\n"
         "Slouží jen k odhadu SINR a rychlosti.",
     "1 stream (1×1)": "1 proud (1×1)",
     "2 streams (2×2 MIMO)": "2 proudy (2×2 MIMO)",
@@ -332,8 +374,8 @@ CS: dict[str, str] = {
     "Collecting data… {n} of {min} frames": "Sbírám data… {n} z {min} snímků",
     "Last {n} frames ({t}), centre frequencies in 5 MHz steps. Rough estimate – check that the frequency "
     "is allowed in your country.":
-        "Posledních {n} snímků ({t}), střední frekvence po 5 MHz. Jen hrubý odhad – ověřte, že je frekvence "
-        "ve vaší zemi povolená.",
+        "Posledních {n} snímků ({t}), střední frekvence po 5 MHz. Jen hrubý odhad – ověř, že je frekvence "
+        "ve tvé zemi povolená.",
     "{f} MHz{ch}: 90 % of time below {p90} dBm, typically {med} dBm, busy {busy} %":
         "{f} MHz{ch}: 90 % času pod {p90} dBm, běžně {med} dBm, vytížení {busy} %",
     "{n} s": "{n} s",
@@ -358,16 +400,26 @@ CS: dict[str, str] = {
     "Drag – pan along the frequency axis\n"
     "Double-click / Ctrl+0 – show the full range\n"
     "Click the Real-time View legend – hide/show a trace\n"
+    "Ctrl+N / F5 / Ctrl+D – connect / reconnect with the same settings / disconnect\n"
     "Ctrl+R – clear collected data\n"
-    "Ctrl+L – device communication log\n"
-    "F5 – reconnect with the same settings":
+    "Ctrl+S – save image (PNG)\n"
+    "Ctrl+O – play back a recording\n"
+    "F9 – start / stop recording\n"
+    "Ctrl+Shift+S – save collected data as a recording\n"
+    "Ctrl+B – best frequency finder\n"
+    "Ctrl+L – device communication log":
         "Kolečko myši – přiblížení frekvenční osy (všechny grafy najednou)\n"
         "Tažení myší – posun po frekvenci\n"
         "Dvojklik / Ctrl+0 – zobrazit celý rozsah\n"
         "Klik na legendu Real-time View – skrýt/zobrazit křivku\n"
+        "Ctrl+N / F5 / Ctrl+D – připojit / připojit znovu se stejným nastavením / odpojit\n"
         "Ctrl+R – vymazat nasbíraná data\n"
-        "Ctrl+L – log komunikace se zařízením\n"
-        "F5 – připojit znovu se stejným nastavením",
+        "Ctrl+S – uložit obrázek (PNG)\n"
+        "Ctrl+O – přehrát záznam\n"
+        "F9 – spustit / zastavit nahrávání\n"
+        "Ctrl+Shift+S – uložit nasbíraná data jako záznam\n"
+        "Ctrl+B – hledání nejlepší frekvence\n"
+        "Ctrl+L – log komunikace se zařízením",
     "About": "O aplikaci",
     "<b>AirViewer {version}</b><br>"
     "Replacement for the Ubiquiti airView Java client for airMAX devices (airOS 5.x / 6.x).<br><br>"
@@ -452,9 +504,9 @@ CS: dict[str, str] = {
     "Waiting for the device to start airView… {t:.0f} / {total:.0f} s":
         "Čekám, až zařízení spustí airView… {t:.0f} / {total:.0f} s",
     "Configuration: {model}, firmware {fw}, range {lo}–{hi} MHz, resolution {res:g} kHz, "
-    "{bands} bands, {channels} channels":
+    "{bands}, {channels}":
         "Konfigurace: {model}, firmware {fw}, rozsah {lo}–{hi} MHz, rozlišení {res:g} kHz, "
-        "{bands} pásem, {channels} kanálů",
+        "{bands}, {channels}",
     "The device refused the connection: {line}": "Zařízení odmítlo spojení: {line}",
     "The device rejected the requested frequency range ({lo:g}–{hi:g} MHz).":
         "Zařízení odmítlo požadovaný frekvenční rozsah ({lo:g}–{hi:g} MHz).",
@@ -465,12 +517,8 @@ CS: dict[str, str] = {
     "no reply within {t:g} s ({n}× in a row, silent for {s:.1f} s) – asking again":
         "bez odpovědi do {t:g} s ({n}× po sobě, ticho {s:.1f} s) – ptám se znovu",
     "The device has not responded for {s:.0f} s – asking again…": "Zařízení neodpovídá {s:.0f} s – ptám se znovu…",
-    "The device did not answer {n} requests in a row ({s:.0f} s).":
-        "Zařízení neodpovědělo na {n} dotazů po sobě ({s:.0f} s).",
     "The device stopped sending data.\n{exc}": "Zařízení přestalo posílat data.\n{exc}",
     "{exc} – opening a new connection ({n}/{max})": "{exc} – navazuji nové spojení ({n}/{max})",
-    "The device responds again (after {n} unanswered requests)":
-        "Zařízení znovu odpovídá (po {n} nezodpovězených dotazech)",
     "Frame {nr} has no data yet (all {nodata:g}), waiting… ({n}×)":
         "Snímek {nr} zatím bez dat (samé {nodata:g}), čekám… ({n}×)",
     "Waiting for the first frame – the device is sweeping the band… {t:.0f} s":
@@ -491,5 +539,42 @@ CS: dict[str, str] = {
     "The recording lacks the frequency range – the X axis shows bin numbers.":
         "V záznamu chybí frekvenční rozsah – osa X ukazuje čísla binů.",
     "The file contains no frames (FRAME).": "Soubor neobsahuje žádné snímky (FRAME).",
-    "Playback finished ({n} frames)": "Přehrávání dokončeno ({n} snímků)",
+}
+
+
+# Tvary podle počtu (viz trn): anglický tvar pro víc kusů → (anglicky 1, česky 1, česky 2–4, česky 0 a 5+)
+PLURALS: dict[str, tuple[str, str, str, str]] = {
+    "● REC {t} · {n} frames": ("● REC {t} · {n} frame",
+                               "● REC {t} · {n} snímek", "● REC {t} · {n} snímky", "● REC {t} · {n} snímků"),
+    "Recording saved: {path} ({n} frames)": (
+        "Recording saved: {path} ({n} frame)",
+        "Záznam uložen: {path} ({n} snímek)", "Záznam uložen: {path} ({n} snímky)",
+        "Záznam uložen: {path} ({n} snímků)"),
+    "Saved {n} frames ({t}) to {path}": (
+        "Saved {n} frame ({t}) to {path}",
+        "Uložen {n} snímek ({t}) do {path}", "Uloženy {n} snímky ({t}) do {path}",
+        "Uloženo {n} snímků ({t}) do {path}"),
+    "Playback finished ({n} frames)": (
+        "Playback finished ({n} frame)",
+        "Přehrávání dokončeno ({n} snímek)", "Přehrávání dokončeno ({n} snímky)",
+        "Přehrávání dokončeno ({n} snímků)"),
+    "{lvl} dBm: {n} hits": ("{lvl} dBm: {n} hit", "{lvl} dBm: {n} zásah", "{lvl} dBm: {n} zásahy",
+                            "{lvl} dBm: {n} zásahů"),
+    "Frame {nr} has {n} values instead of {m} (damaged line?) – skipped": (
+        "Frame {nr} has {n} value instead of {m} (damaged line?) – skipped",
+        "Snímek {nr} má {n} hodnotu místo {m} (poškozený řádek?) – přeskočen",
+        "Snímek {nr} má {n} hodnoty místo {m} (poškozený řádek?) – přeskočen",
+        "Snímek {nr} má {n} hodnot místo {m} (poškozený řádek?) – přeskočen"),
+    "The device did not answer {n} requests in a row ({s:.0f} s).": (
+        "The device did not answer {n} request in a row ({s:.0f} s).",
+        "Zařízení neodpovědělo na {n} dotaz po sobě ({s:.0f} s).",
+        "Zařízení neodpovědělo na {n} dotazy po sobě ({s:.0f} s).",
+        "Zařízení neodpovědělo na {n} dotazů po sobě ({s:.0f} s)."),
+    "The device responds again (after {n} unanswered requests)": (
+        "The device responds again (after {n} unanswered request)",
+        "Zařízení znovu odpovídá (po {n} nezodpovězeném dotazu)",
+        "Zařízení znovu odpovídá (po {n} nezodpovězených dotazech)",
+        "Zařízení znovu odpovídá (po {n} nezodpovězených dotazech)"),
+    "{n} bands": ("{n} band", "{n} pásmo", "{n} pásma", "{n} pásem"),
+    "{n} channels": ("{n} channel", "{n} kanál", "{n} kanály", "{n} kanálů"),
 }

@@ -50,7 +50,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .i18n import tr
+from .i18n import fmt_num, tr, trn
 
 
 class AirViewError(Exception):
@@ -156,6 +156,24 @@ def _num(text: str):
     return x if math.isfinite(x) and abs(x) < 1e12 else None
 
 
+def _join_lists(fields: list[str]) -> list[str]:
+    """Spojí zpět seznam (od|do|název~…), který rozdělila čárka v názvu pásma.
+
+    Pokračování je pole, jehož první položka (před „~“) nemá „|“ – buď obsahuje další položky
+    seznamu, nebo předchozí název má neuzavřenou závorku a pole není číslo (rozlišení)."""
+    out: list[str] = []
+    for fld in fields:
+        if out and "|" in out[-1]:
+            prev_label = out[-1].rsplit("~", 1)[-1].rsplit("|", 1)[-1]
+            first = fld.split("~", 1)[0]
+            unclosed = prev_label.count("(") > prev_label.count(")") and bool(fld.strip()) and _num(fld) is None
+            if "|" not in first and ("|" in fld or unclosed):
+                out[-1] += "," + fld
+                continue
+        out.append(fld)
+    return out
+
+
 def parse_configuration(val: str) -> dict:
     """Rozebere odpověď CONFIGURATION na CONNECT (viz docstring modulu)."""
     fields = [f.strip() for f in val.split(",")]
@@ -164,7 +182,8 @@ def parse_configuration(val: str) -> dict:
         cfg["firmware"] = fields[1]
         cfg["model"] = fields[4] or fields[5]
         cfg["mac"] = fields[6].replace(":", "").upper()
-    for i, fld in enumerate(fields):
+    lists = [f.strip() for f in _join_lists(val.split(","))]
+    for i, fld in enumerate(lists):
         if "|" not in fld:
             continue
         items = [p.split("|") for p in fld.split("~") if p]
@@ -176,7 +195,7 @@ def parse_configuration(val: str) -> dict:
             continue
         if all(x > 1e7 for x in firsts):              # pásma: od_Hz|do_Hz|název
             cfg["bands"] = [(a / 1e6, b / 1e6, p[2]) for a, b, p in zip(firsts, seconds, items)]
-            res = _num(fields[i + 1]) if i + 1 < len(fields) else None
+            res = _num(lists[i + 1]) if i + 1 < len(lists) else None
             if res and 1e3 <= res <= 1e8:
                 cfg["resolution_mhz"] = res / 1e6
         else:                                          # kanály: číslo|frekvence_Hz|šířka_Hz
@@ -237,7 +256,11 @@ class WebSession:
         self.timeout = timeout
         self.trace = trace            # trace(text) – ladicí log (bez těla požadavku = bez hesla)
         self.cookies = http.cookiejar.CookieJar()
+        # vždy přímo, bez proxy (HTTP(S)_PROXY, proxy z nastavení Windows): zařízení je v místní
+        # síti a airView port se stejně připojuje napřímo – přes proxy by přihlášení selhalo
+        # s matoucí chybou, nebo by „prošlo“ na stránce proxy a zařízení by se nepřepnulo
         self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(self.cookies),
             urllib.request.HTTPSHandler(context=legacy_ssl_context()),
         )
@@ -453,6 +476,7 @@ class Recorder:
     def __init__(self, path: str):
         self.path = path
         self.fh = open(path, "a", encoding="ascii", errors="replace", newline="\n")
+        self.new = self.fh.tell() == 0     # soubor vznikl teď (prázdný) – nic cizího v něm není
 
     def write(self, line: str, ts: float | None = None) -> None:
         self.fh.write(f"{time.time() if ts is None else ts}\x01{line}\n")
@@ -873,10 +897,11 @@ class LiveSource(Source):
             d = self.devcfg
             self.sink.log(tr(
                 "Configuration: {model}, firmware {fw}, range {lo}–{hi} MHz, resolution {res:g} kHz, "
-                "{bands} bands, {channels} channels",
+                "{bands}, {channels}",
                 model=d.get("model", "?"), fw=d.get("firmware", "?"), lo=d.get("min_mhz", "?"),
                 hi=d.get("max_mhz", "?"), res=d.get("resolution_mhz", 0) * 1000,
-                bands=len(d.get("bands", [])), channels=len(d.get("channels", []))))
+                bands=trn("{n} bands", len(d.get("bands", [])), n=len(d.get("bands", []))),
+                channels=trn("{n} channels", len(d.get("channels", [])), n=len(d.get("channels", [])))))
             self.sink.config(self.devcfg)
             if not self._info and d.get("model"):
                 self.sink.device(self._describe({"model": d["model"], "mac": d.get("mac", "")}))
@@ -1040,8 +1065,8 @@ class LiveSource(Source):
                         self.sink.status(tr("The device has not responded for {s:.0f} s – asking again…", s=silent))
                         continue
                     stalls += 1
-                    raise AirViewError(tr("The device did not answer {n} requests in a row ({s:.0f} s).",
-                                           n=unanswered, s=silent))
+                    raise AirViewError(trn("The device did not answer {n} requests in a row ({s:.0f} s).",
+                                            unanswered, n=unanswered, s=silent))
             except (OSError, AirViewError) as exc:
                 if self.halted:
                     return
@@ -1069,7 +1094,8 @@ class LiveSource(Source):
                 continue
 
             if unanswered:
-                self.sink.log(tr("The device responds again (after {n} unanswered requests)", n=unanswered))
+                self.sink.log(trn("The device responds again (after {n} unanswered requests)", unanswered,
+                                  n=unanswered))
                 self.sink.status(tr("Scanning…") if conn_frames else tr("Waiting for the first frame…"))
                 unanswered = 0
             while line is not None:              # odpověď + další, které už dorazily
@@ -1300,11 +1326,16 @@ class ReplaySource(Source):
         def drop_held() -> None:
             nonlocal held
             if held is not None:
-                self.sink.log(tr("Frame {nr} has {n} values instead of {m} (damaged line?) – skipped",
-                                 nr=held[1], n=held[2].size, m=bins))
+                self.sink.log(trn("Frame {nr} has {n} values instead of {m} (damaged line?) – skipped",
+                                  held[2].size, nr=held[1], n=fmt_num(held[2].size), m=fmt_num(bins)))
                 held = None
 
-        with open(self.path, encoding="ascii", errors="replace") as fh:
+        try:
+            fh = open(self.path, encoding="ascii", errors="replace")
+        except OSError as exc:
+            raise AirViewError(tr("Cannot open the recording {path}: {msg}", path=self.path,
+                                  msg=exc.strerror or exc)) from None
+        with fh:
             for raw in fh:
                 if self.halted:
                     return
@@ -1377,4 +1408,4 @@ class ReplaySource(Source):
             self.sink.log(tr("The recording ends with a range change without data – skipped"))
         if count == 0:
             raise AirViewError(tr("The file contains no frames (FRAME)."))
-        self.sink.status(tr("Playback finished ({n} frames)", n=count))
+        self.sink.status(trn("Playback finished ({n} frames)", count, n=fmt_num(count)))

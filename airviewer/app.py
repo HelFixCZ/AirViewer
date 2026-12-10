@@ -5,11 +5,13 @@ import argparse
 import dataclasses
 import datetime as _dt
 import functools
+import html
 import os
 import re
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
@@ -25,12 +27,12 @@ from PySide6.QtGui import (  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QAbstractItemView, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
     QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import __version__, finder, i18n  # noqa: E402
-from .i18n import fmt_num, tr  # noqa: E402
+from .i18n import fmt_num, tr, trn  # noqa: E402
 from .protocol import (  # noqa: E402
     NODATA, RANGE_PRESETS, DemoSource, LiveConfig, LiveSource, Recorder, ReplaySource, Sink, format_frame,
     format_range,
@@ -335,11 +337,14 @@ class BridgeSink(Sink):
             if self._held is None:
                 self._held = []
 
-    def retarget(self, bridge: Bridge, gen: int) -> None:
-        """Další události půjdou jinému oknu; podržené se mu doručí hned (volá vlákno GUI)."""
+    def retarget(self, bridge: Bridge | None, gen: int) -> None:
+        """Další události půjdou jinému oknu; podržené se mu doručí hned (volá vlákno GUI).
+        `bridge` None = zdroj byl zastaven, jeho další události se zahodí."""
         with self._lock:
             self._target = (bridge, gen)
             held, self._held = self._held, None
+        if bridge is None:
+            return
         for name, args in held or ():
             getattr(bridge, name).emit(gen, *args)
 
@@ -349,7 +354,12 @@ class BridgeSink(Sink):
                 self._held.append((name, args))
                 return
             bridge, gen = self._target
-            getattr(bridge, name).emit(gen, *args)    # do jiného vlákna jen zařadí do fronty
+            if bridge is None:
+                return
+            try:
+                getattr(bridge, name).emit(gen, *args)    # do jiného vlákna jen zařadí do fronty
+            except RuntimeError:                          # okno (a jeho Bridge) už zaniklo
+                pass
 
     def status(self, text): self._emit("status", text)
     def device(self, text): self._emit("device", text)
@@ -689,6 +699,22 @@ class Panel(QFrame):
         lay.setSpacing(0)
         lay.addWidget(header)
         lay.addWidget(plot, 1)
+
+
+def fit_default_size(win: QWidget, w: int, h: int, center: bool = False) -> None:
+    """Výchozí velikost okna – nejvýš taková, aby se i s rámečkem a titulkem vešlo na obrazovku
+    (notebook 1920×1080 při 150 % má jen ~1280×680 bodů). `center`: umístit doprostřed."""
+    scr = win.screen() or QApplication.primaryScreen()
+    if scr is None:
+        win.resize(w, h)
+        return
+    av = scr.availableGeometry()
+    fw, fh = 16, 48                    # rámeček a titulek (před prvním zobrazením ještě neznámé)
+    w, h = max(200, min(w, av.width() - fw)), max(200, min(h, av.height() - fh))
+    win.resize(w, h)
+    if center:
+        w, h = win.width(), win.height()           # nejmenší velikost okna může být větší
+        win.move(av.x() + max(0, (av.width() - w - fw) // 2), av.y() + max(0, (av.height() - h - fh) // 2))
 
 
 def make_icon() -> QIcon:
@@ -1113,7 +1139,7 @@ class LogDialog(QDialog):
         btn_copy = QPushButton(tr("Copy all"))
         btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
         btn_clear = QPushButton(tr("Clear"))
-        btn_clear.clicked.connect(self.text.clear)
+        btn_clear.clicked.connect(self._clear)
         btn_close = QPushButton(tr("Close"))
         btn_close.clicked.connect(self.hide)
         row = QHBoxLayout()
@@ -1128,6 +1154,11 @@ class LogDialog(QDialog):
     def append(self, text: str) -> None:
         stamp = _dt.datetime.now().strftime("%H:%M:%S")
         self.text.appendPlainText(f"[{stamp}] {text}")
+
+    def _clear(self) -> None:
+        self.text.clear()
+        if _RELAY is not None:                     # vnitřní chyby se po vymazání logu zapíšou znovu
+            _RELAY._seen.clear()
 
 
 @dataclasses.dataclass
@@ -1214,10 +1245,32 @@ QTableWidget#finderTable QScrollBar::handle:horizontal { min-width:24px; }
 QTableWidget#finderTable QScrollBar::add-line, QTableWidget#finderTable QScrollBar::sub-line {
     width:0; height:0; border:none; }
 QTableWidget#finderTable QScrollBar::add-page, QTableWidget#finderTable QScrollBar::sub-page { background:none; }
+QScrollArea#detailsScroll, #details { background:transparent; }
+QScrollArea#detailsScroll QScrollBar:vertical { background:#1e1e1e; border:none; width:10px; margin:0; }
+QScrollArea#detailsScroll QScrollBar::handle:vertical { background:#4a4a4a; min-height:24px; }
+QScrollArea#detailsScroll QScrollBar::add-line, QScrollArea#detailsScroll QScrollBar::sub-line {
+    width:0; height:0; border:none; }
+QScrollArea#detailsScroll QScrollBar::add-page, QScrollArea#detailsScroll QScrollBar::sub-page { background:none; }
 #details QLabel { color:#e6e6e6; }
 #details QLabel[role="key"] { color:#999999; }
 #details QLabel[role="note"] { color:#8a8a8a; }
 """
+
+
+class _DetailsScroll(QScrollArea):
+    """Posouvá se jen svisle – na šířku je vždy celý obsah (rozdělovač ho nesmí oříznout)."""
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        w = self.widget()
+        if w is not None:
+            hint.setWidth(w.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width())
+        return hint
+
+    def eventFilter(self, obj, ev):                # obsah se změnil (jiný kanál) → nová šířka
+        if obj is self.widget() and ev.type() == QEvent.Type.LayoutRequest:
+            self.updateGeometry()
+        return super().eventFilter(obj, ev)
 
 
 class FinderDialog(QDialog):
@@ -1270,13 +1323,17 @@ class FinderDialog(QDialog):
         lay.addWidget(self.split_v, 1)
         lay.addWidget(self._build_bottom())
 
-        if st.value("finder_geometry"):
-            self.restoreGeometry(st.value("finder_geometry"))
+        # Windows nechá okno hledání zvětšit na celou obrazovku (malé displeje, velké písmo)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        geo = st.value("finder_geometry")
+        # obnova se nepovede po změně monitoru / měřítka – pak výchozí velikost podle obrazovky
+        # a rozdělení oken z velkého monitoru se nepoužije
+        if geo and self.restoreGeometry(geo):
+            for sp, key in ((self.split_v, "finder_split_v"), (self.split_h, "finder_split_h")):
+                if st.value(key):
+                    sp.restoreState(st.value(key))
         else:
-            self.resize(1000, 700)
-        for sp, key in ((self.split_v, "finder_split_v"), (self.split_h, "finder_split_h")):
-            if st.value(key):
-                sp.restoreState(st.value(key))
+            fit_default_size(self, 1000, 700)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -1325,7 +1382,7 @@ class FinderDialog(QDialog):
 
     def _build_chart(self) -> QWidget:
         self.plot = make_plot(tr("Level (dBm)"), 30)
-        self.plot.setMinimumHeight(170)
+        self.plot.setMinimumHeight(110)
         pi = self.plot.getPlotItem()
         pi.setLabel("bottom", tr("Centre frequency (MHz)"), color="#e6e6e6")
         self.vb = pi.getViewBox()
@@ -1457,7 +1514,15 @@ class FinderDialog(QDialog):
         g.setColumnStretch(3, 1)
         spacer = QWidget()
         spacer.setFixedHeight(self.scale.sizeHint().height())      # záhlaví stejně vysoké jako u seznamu
-        self.details_panel = Panel("", spacer, body)
+        # na nízké obrazovce se podrobnosti posouvají – okno pak jde zmenšit na výšku obrazovky
+        scroll = _DetailsScroll()
+        scroll.setObjectName("detailsScroll")
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        scroll.viewport().setAutoFillBackground(False)
+        self.details_panel = Panel("", spacer, scroll)
         return self.details_panel
 
     def _build_bottom(self) -> QWidget:
@@ -1501,7 +1566,8 @@ class FinderDialog(QDialog):
     def _scan(self, job: int, args, span) -> None:
         try:
             res = finder.scan(*args)
-        except Exception:                          # noqa: BLE001 – při chybě se výsledek jen neukáže
+        except Exception:                          # noqa: BLE001 – výsledek se neukáže, chyba jde do logu
+            sys.excepthook(*sys.exc_info())
             res = {}
         try:
             self.scanned.emit(job, res, span)
@@ -1854,7 +1920,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(tr("AirViewer – airView spectrum analyzer"))
         self.setWindowIcon(make_icon())
-        self.resize(1280, 900)
         self.setStyleSheet(STYLE)
 
         self.bridge = Bridge(self)
@@ -1898,8 +1963,9 @@ class MainWindow(QMainWindow):
         self.fps_timer.start(1000)
 
         st = QSettings("AirViewer", "AirViewer")
-        if st.value("geometry"):
-            self.restoreGeometry(st.value("geometry"))
+        geo = st.value("geometry")
+        if not (geo and self.restoreGeometry(geo)):     # první spuštění / jiný monitor či měřítko
+            fit_default_size(self, 1280, 900, center=True)
         if st.value("splitter"):
             self.splitter.restoreState(st.value("splitter"))
 
@@ -2086,7 +2152,7 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         self._act(m_file, tr("D&emo (simulated data)"), lambda: self.start("demo", None))
         self._act(m_file, tr("&Play recording…"), self._menu_replay, "Ctrl+O")
-        self.act_rec = self._act(m_file, tr("Start &recording"), self.toggle_recording, "F9")
+        self.act_rec = self._act(m_file, tr("S&tart recording"), self.toggle_recording, "F9")
         self._act(m_file, tr("Sa&ve collected data as recording…"), self.save_collected_dialog, "Ctrl+Shift+S")
         self._act(m_file, tr("Open debug &log folder"), self.open_log_dir)
         m_file.addSeparator()
@@ -2109,7 +2175,7 @@ class MainWindow(QMainWindow):
         m_view.addSeparator()
         self._act(m_view, tr("Communication &log…"), self.show_log, "Ctrl+L")
         m_view.addSeparator()
-        m_lang = m_view.addMenu(tr("&Language"))
+        m_lang = m_view.addMenu(tr("Lan&guage"))
         group = QActionGroup(self)
         for code, name in i18n.LANGUAGES.items():
             act = QAction(name, self, checkable=True, checked=code == i18n.language())
@@ -2293,8 +2359,15 @@ class MainWindow(QMainWindow):
                     continue
                 try:
                     os.makedirs(folder, exist_ok=True)
-                    path = os.path.join(folder, f"{prefix}-{stem}.{ext}")
-                    open(path, "a").close()
+                    # vlastní soubor pro každé připojení – předchozí vlákno může ještě dobíhat
+                    base = os.path.join(folder, f"{prefix}-{stem}")
+                    for i in range(1, 1000):
+                        path = f"{base}.{ext}" if i == 1 else f"{base}-{i}.{ext}"
+                        try:
+                            open(path, "x").close()
+                            break
+                        except FileExistsError:
+                            continue
                 except OSError as exc:
                     notes.append(tr("Cannot create a file in folder {folder}: {exc}", folder=folder, exc=exc))
                     path = ""
@@ -2327,16 +2400,22 @@ class MainWindow(QMainWindow):
             self.stop_recording()
         if self.source:
             src, self.source = self.source, None
+            # na konec vlákna se nečeká: přihlášení / connect() nejde přerušit a okno by zamrzlo
+            # až na 1,5 s; pozdní signály starého zdroje zahodí číslo generace, ladicí log
+            # zavře vlákno samo
             src.stop()
-            src.join(1.5)
+        if self._sink is not None:
+            self._sink.retarget(None, -1)          # vlákno může doběhnout i po zrušení okna
         self._sink = None
         self.gen += 1          # signály starého zdroje se ignorují
         self.range_box.setEnabled(False)
 
     def disconnect_source(self):
         if self.source:
+            had_rec = self.recorder is not None
             self.stop_source()
-            self.statusBar().showMessage(tr("Disconnected"))
+            if not had_rec:                        # jinak zůstane „Záznam uložen / zahozen …“
+                self.statusBar().showMessage(tr("Disconnected"))
             self.log_dialog.append(tr("Disconnected by user"))
 
     # ------------------------------------------------------------ signály
@@ -2415,11 +2494,12 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
         bands = cfg.get("bands")
         if bands:
+            # název v závorce („5.470-5.725 (U-NII-2C)“); neuzavřená závorka = celý popisek
+            names = {b: (m.group(1) if (m := re.search(r"\((.*)\)", b[2])) else b[2].strip()) for b in bands}
             named = [b for b in bands if "(" in b[2]]
             plain = sorted((b for b in bands if "(" not in b[2]), key=lambda b: b[0])
-            for lo, hi, label in sorted(named, key=lambda b: b[0]):
-                name = re.search(r"\((.*)\)", label).group(1)
-                add(f"{lo:.0f}–{hi:.0f} MHz   {name}", lo, hi)
+            for band in sorted(named, key=lambda b: b[0]):
+                add(f"{band[0]:.0f}–{band[1]:.0f} MHz   {names[band]}", band[0], band[1])
             if named and plain:
                 menu.addSeparator()
             for lo, hi, _ in plain:
@@ -2522,7 +2602,7 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self, gen):
         if gen == self.gen:
-            self.stop_recording()
+            self.stop_recording(quiet=True)
             self.source = None
             self.range_box.setEnabled(False)
             # po chybě a po dokončeném přehrávání zůstane poslední zpráva
@@ -2629,7 +2709,8 @@ class MainWindow(QMainWindow):
             parts.append(tr("current {cur} / average {avg} / max {mx} dBm",
                              cur=f"{m.current[i]:.0f}", avg=fmt_num(m.avg[i], 1), mx=f"{m.maxv[i]:.0f}"))
             if key == "hist" and PMIN <= fy < PMAX:
-                parts.append(tr("{lvl} dBm: {n} hits", lvl=f"{fy:.0f}", n=m.hist[int(fy - PMIN), i]))
+                hits = int(m.hist[int(fy - PMIN), i])
+                parts.append(trn("{lvl} dBm: {n} hits", hits, lvl=f"{fy:.0f}", n=hits))
         if key == "wf":
             parts.append(tr("time {t} min", t=fmt_num(max(fy, 0), 2)))
         elif key == "rt":
@@ -2692,7 +2773,9 @@ class MainWindow(QMainWindow):
         self._update_rec_label()
         return True
 
-    def stop_recording(self) -> None:
+    def stop_recording(self, quiet: bool = False) -> None:
+        """Ukončí nahrávání. `quiet`: zpráva jen do logu – ve stavovém řádku zůstane chyba
+        nebo „Přehrávání dokončeno“ (zdroj skončil sám)."""
         rec, self.recorder = self.recorder, None
         if rec is None:
             return
@@ -2700,9 +2783,18 @@ class MainWindow(QMainWindow):
             rec.close()
         except OSError:
             pass
-        msg = tr("Recording saved: {path} ({n} frames)", path=rec.path, n=self._rec_frames)
+        msg = trn("Recording saved: {path} ({n} frames)", self._rec_frames, path=rec.path,
+                  n=fmt_num(self._rec_frames))
+        if self._rec_frames == 0 and rec.new:
+            # bez jediného snímku nejde přehrát (třeba spojení, které se nepovedlo) – nenechávat
+            try:
+                os.remove(rec.path)
+                msg = tr("Recording discarded – no frames were received ({path})", path=rec.path)
+            except OSError:
+                pass
         self.log_dialog.append(msg)
-        self.statusBar().showMessage(msg)
+        if not quiet:
+            self.statusBar().showMessage(msg)
         self._update_rec_label()
 
     def _rec_write(self, line: str, ts: float | None = None) -> None:
@@ -2718,6 +2810,11 @@ class MainWindow(QMainWindow):
                 rec.close()
             except OSError:
                 pass
+            if self._rec_frames == 0 and rec.new:  # bez snímku nejde přehrát – nenechávat
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             self._update_rec_label()
             msg = tr("Recording stopped – writing to {path} failed: {exc}", path=path, exc=exc)
             self.log_dialog.append(msg)
@@ -2726,7 +2823,7 @@ class MainWindow(QMainWindow):
     def _update_rec_label(self) -> None:
         on = self.recorder is not None
         self.btn_rec.setText(tr("■ Stop") if on else tr("● Record"))
-        self.act_rec.setText(tr("Stop &recording") if on else tr("Start &recording"))
+        self.act_rec.setText(tr("S&top recording") if on else tr("S&tart recording"))
         if on == self.lbl_rec.isHidden():
             if on:       # místo pro ukazatel vezme popiskům – minimální šířka okna se nezvětší
                 freed = sum(min(lbl.sizeHint().width(), lbl._min_width)
@@ -2739,7 +2836,7 @@ class MainWindow(QMainWindow):
             secs = int(time.monotonic() - self._rec_t0)
             h, rest = divmod(secs, 3600)
             t = f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60}:{rest % 60:02d}"
-            self.lbl_rec.setText(tr("● REC {t} · {n} frames", t=t, n=fmt_num(self._rec_frames)))
+            self.lbl_rec.setText(trn("● REC {t} · {n} frames", self._rec_frames, t=t, n=fmt_num(self._rec_frames)))
             self.lbl_rec.set_short(f"● REC {t}", f"● {t}")
             self.lbl_rec.set_tip(self.recorder.path)
 
@@ -2772,7 +2869,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "AirViewer", tr("The recording could not be saved: {exc}", exc=exc))
             return
         span = float(ts[-1] - ts[0]) if len(ts) > 1 else 0.0
-        msg = tr("Saved {n} frames ({t}) to {path}", n=n, t=fmt_duration(span), path=path)
+        msg = trn("Saved {n} frames ({t}) to {path}", n, n=fmt_num(n), t=fmt_duration(span), path=path)
         self.log_dialog.append(msg)
         self.statusBar().showMessage(msg)
 
@@ -2825,9 +2922,14 @@ class MainWindow(QMainWindow):
             "Drag – pan along the frequency axis\n"
             "Double-click / Ctrl+0 – show the full range\n"
             "Click the Real-time View legend – hide/show a trace\n"
+            "Ctrl+N / F5 / Ctrl+D – connect / reconnect with the same settings / disconnect\n"
             "Ctrl+R – clear collected data\n"
-            "Ctrl+L – device communication log\n"
-            "F5 – reconnect with the same settings"))
+            "Ctrl+S – save image (PNG)\n"
+            "Ctrl+O – play back a recording\n"
+            "F9 – start / stop recording\n"
+            "Ctrl+Shift+S – save collected data as a recording\n"
+            "Ctrl+B – best frequency finder\n"
+            "Ctrl+L – device communication log"))
 
     def _about(self):
         show_about(self)
@@ -2838,7 +2940,12 @@ class MainWindow(QMainWindow):
         st.setValue("splitter", self.splitter.saveState())
 
     def closeEvent(self, ev):
+        src = self.source
+        if src is not None:
+            self.hide()                            # čekání na vlákno (níž) už není vidět
         self.stop_source()
+        if src is not None:
+            src.join(1.5)                          # ať ladicí log stihne doběhnout a zavřít se
         self._save_window_state()
         self.log_dialog.hide()
         if self.finder_dialog is not None:
@@ -2847,8 +2954,120 @@ class MainWindow(QMainWindow):
 
 
 # --------------------------------------------------------------------------- #
+class _ErrorRelay(QObject):
+    """Neočekávaná výjimka (slot v GUI, jiné vlákno) → log komunikace, ladicí log a jednou
+    za běh upozornění. Ve windowed exe není stderr, takže by jinak beze stopy zmizela."""
+    raised = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self._seen: set[tuple] = set()
+        self._warned = False
+        self.raised.connect(self._show, Qt.ConnectionType.QueuedConnection)
+
+    def hook(self, exc_type, exc, tb) -> None:          # sys.excepthook – z libovolného vlákna
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(text)
+            except (OSError, ValueError):
+                pass
+        try:
+            self.raised.emit(text)
+        except RuntimeError:                               # aplikace už končí
+            pass
+
+    def thread_hook(self, args) -> None:                   # threading.excepthook
+        if args.exc_type is not SystemExit:
+            self.hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+    def _show(self, text: str) -> None:
+        win = MainWindow.current
+        try:
+            if win is None or not win.isVisible():
+                return
+            dbg = getattr(win.source, "dbg", None)
+            key = (text, getattr(dbg, "path", None))       # do každého ladicího logu (souboru) jednou
+            if key in self._seen:                          # stejná chyba (třeba při každém překreslení)
+                return
+            self._seen.add(key)
+            win.log_dialog.append(tr("INTERNAL ERROR – please report it together with this log:\n{text}",
+                                     text=text.rstrip()))
+            if dbg is not None:
+                dbg.write("ERROR", text.rstrip())
+            if self._warned:
+                return
+            self._warned = True
+            box = QMessageBox(QMessageBox.Icon.Warning, "AirViewer", tr(
+                "An internal error occurred. AirViewer keeps running, but part of the window may not "
+                "have been updated.\nDetails are in the communication log (View → Communication log)."),
+                parent=win)
+            btn_log = box.addButton(tr("Show log"), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(tr("Close"), QMessageBox.ButtonRole.RejectRole)
+            box.setWindowModality(Qt.WindowModality.NonModal)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            btn_log.clicked.connect(win.show_log)
+            box.show()
+        except Exception:                                  # noqa: BLE001 – hlášení chyby nesmí samo spadnout
+            pass
+
+
+_RELAY: _ErrorRelay | None = None
+
+
+class _ArgParser(argparse.ArgumentParser):
+    """Výpis --help a chyb v parametrech ukáže v okně, když exe nemá konzoli (windowed build
+    spuštěný z Průzkumníka, přetažením souboru, „Otevřít v programu“) – jinak by tiše skončil."""
+    _shown = ""
+
+    def _print_message(self, message, file=None):
+        if not message:
+            return
+        if file is None:
+            file = sys.stderr
+        if file is None:
+            self._shown += message
+        else:
+            file.write(message)
+
+    def _html(self) -> str:
+        """Nápověda / použití ve sloupcích (<pre>), řádek s chybou se smí zalomit (bývá v něm cesta)."""
+        text = self._shown.rstrip()
+        head, sep, err = text.rpartition("\n" + self.prog + ": error: ")
+        if not sep:
+            return "<pre>" + html.escape(text) + "</pre>"
+        return "<pre>" + html.escape(head) + "</pre><p>" + html.escape(sep.strip() + " " + err) + "</p>"
+
+    def exit(self, status=0, message=None):
+        if message:
+            self._print_message(message, sys.stderr)
+        if self._shown:
+            if QApplication.instance() is None:        # okno se zprávou potřebuje aplikaci Qt
+                self._app = QApplication(sys.argv[:1])
+            box = QMessageBox(QMessageBox.Icon.Information if status == 0 else QMessageBox.Icon.Warning,
+                              "AirViewer", self._html())
+            box.exec()
+        sys.exit(status)
+
+
+def _range_arg(text: str) -> tuple[float, float]:
+    try:
+        lo, hi = (float(x) for x in text.split("-"))
+    except ValueError:
+        lo = hi = 0.0
+    if not (0 < lo < hi < 1e5):
+        raise argparse.ArgumentTypeError(tr("expected FROM-TO in MHz, e.g. 5150-5875"))
+    return lo, hi
+
+
 def parse_args(argv):
-    ap = argparse.ArgumentParser(prog="AirViewer", description=tr("UBNT airView spectrum analyzer"))
+    ap = _ArgParser(prog="AirViewer", description=tr("UBNT airView spectrum analyzer"))
+    ap.add_argument("file", nargs="?", metavar=tr("FILE"),
+                    help=tr("recording to play back (the same as --replay; also when a .dat file is "
+                            "dropped onto AirViewer.exe)"))
     ap.add_argument("--demo", action="store_true", help=tr("run with simulated data"))
     ap.add_argument("--replay", metavar=tr("FILE"), help=tr("play back a recording"))
     ap.add_argument("--speed", type=float, default=10.0, help=tr("playback speed (0 = max)"))
@@ -2858,13 +3077,16 @@ def parse_args(argv):
     ap.add_argument("--scheme", default="auto", choices=["auto", "https", "http"])
     ap.add_argument("--web-port", type=int, default=0)
     ap.add_argument("--airview-port", type=int, default=18888)
-    ap.add_argument("--range", metavar=tr("FROM-TO"), help=tr("range in MHz, e.g. 5150-5875"))
+    ap.add_argument("--range", metavar=tr("FROM-TO"), type=_range_arg, help=tr("range in MHz, e.g. 5150-5875"))
     ap.add_argument("--record", metavar=tr("FOLDER"), default="", help=tr("record data to folder"))
     ap.add_argument("--no-debug-log", action="store_true", help=tr("do not save the debug log"))
     ap.add_argument("--lang", choices=list(i18n.LANGUAGES), help=tr("user interface language"))
     ap.add_argument("--screenshot", metavar="PNG", help=argparse.SUPPRESS)
     ap.add_argument("--quit-after", type=float, default=0, help=argparse.SUPPRESS)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.file and (args.replay or args.demo):
+        ap.error(tr("FILE cannot be combined with --replay or --demo"))
+    return args
 
 
 def main(argv=None) -> int:
@@ -2872,24 +3094,25 @@ def main(argv=None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.lang:
         i18n.set_language(args.lang)
-    app = QApplication(sys.argv[:1])
+    app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("AirViewer")
     app.setWindowIcon(make_icon())
+    global _RELAY
+    relay = _RELAY = _ErrorRelay()
+    sys.excepthook = relay.hook
+    threading.excepthook = relay.thread_hook
     win = MainWindow.current = MainWindow()
     win.show()
 
+    replay = args.replay or args.file
     if args.demo:
         win.start("demo", None)
-    elif args.replay:
-        win.start("replay", (args.replay, args.speed))
+    elif replay:
+        win.start("replay", (replay, args.speed))
     elif args.host:
-        rng = None
-        if args.range:
-            lo, hi = (float(x) for x in args.range.split("-"))
-            rng = (lo, hi)
         win.start("live", LiveConfig(host=args.host, username=args.user, password=args.password,
                                      scheme=args.scheme, web_port=args.web_port,
-                                     airview_port=args.airview_port, range_mhz=rng,
+                                     airview_port=args.airview_port, range_mhz=args.range,
                                      record_path=args.record,
                                      debug_path="" if args.no_debug_log else default_log_dir()))
     elif not win.open_connect_dialog(startup=True):
