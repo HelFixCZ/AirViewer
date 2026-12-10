@@ -43,7 +43,7 @@ pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
 PMIN, PMAX = -130.0, -10.0           # rozsah osy dBm (waveform / real-time)
 BUSY_DB = finder.BUSY_DB             # vzorek o tolik nad šumem = kanál „vytížený“ (i v hledání frekvence)
 BAR_LABEL_MIN = 45                   # nejmenší šířka popisku zařízení a nejklidnějšího kanálu (px)
-REC_SAMPLE = "● REC 99:59:59"        # ukazatel nahrávání ve zkrácené podobě se vejde i takhle dlouhý
+REC_SAMPLE = "● {d}{d}{d}:{d}{d}:{d}{d}"  # nejkratší podoba ukazatele nahrávání (do 999 h), d = číslice
 CHANNEL_HALF_MHZ = 10.0              # statistika kanálu z okna ±10 MHz (20MHz spoj)
 POWER_LEVELS = (-120.0, -20.0)       # barevná škála waterfallu
 PANEL_BG = "#262626"
@@ -127,6 +127,11 @@ def fmt_duration(seconds: float) -> str:
 
 
 def range_to_mhz(lo: float, hi: float) -> tuple[float, float]:
+    """Rozsah v Hz (zařízení), kHz nebo MHz (starší nahrávky) převede na MHz.
+
+    0 – n·10⁶ je osa čísel binů z přehrávání nahrávky bez rozsahu (n hodnot), i když je n < 100."""
+    if lo == 0 and hi >= 1e6 and hi % 1e6 == 0:
+        return 0.0, hi / 1e6
     div = 1e6 if hi >= 1e8 else (1e3 if hi >= 1e5 else 1.0)
     return lo / div, hi / div
 
@@ -595,7 +600,7 @@ class ElidedLabel(QLabel):
     def __init__(self, text: str = "", tip: str = "", min_width: int = 60):
         super().__init__(text)
         self._min_width = min_width
-        self._short = ""                    # kratší podoba textu, když se celý nevejde
+        self._shorts: tuple[str, ...] = ()  # kratší podoby textu (od nejdelší), když se celý nevejde
         self.set_tip(tip)
 
     def set_min_width(self, width: int) -> None:
@@ -603,9 +608,9 @@ class ElidedLabel(QLabel):
             self._min_width = width
             self.updateGeometry()
 
-    def set_short(self, text: str) -> None:
-        if text != self._short:
-            self._short = text
+    def set_short(self, *texts: str) -> None:
+        if texts != self._shorts:
+            self._shorts = texts
             self.update()
 
     def set_tip(self, tip: str) -> None:
@@ -622,10 +627,11 @@ class ElidedLabel(QLabel):
         rect = self.contentsRect()
         fm = self.fontMetrics()
         text = self.text()
-        if self._short and fm.horizontalAdvance(text) > rect.width() >= fm.horizontalAdvance(self._short):
-            text = self._short
-        else:
-            text = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
+        if fm.horizontalAdvance(text) > rect.width():
+            # první kratší podoba, která se vejde; když žádná, zkrátí se „…“ ta nejkratší
+            text = next((s for s in self._shorts if fm.horizontalAdvance(s) <= rect.width()),
+                        fm.elidedText(self._shorts[-1] if self._shorts else text,
+                                      Qt.TextElideMode.ElideRight, rect.width()))
         self.style().drawItemText(p, rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                                   self.palette(), self.isEnabled(), text, self.foregroundRole())
         tip = self._tip if text == self.text() else "\n\n".join(t for t in (self.text(), self._tip) if t)
@@ -1842,6 +1848,7 @@ class MainWindow(QMainWindow):
     current: MainWindow | None = None     # okno se při změně jazyka nahradí novým
     _errors_pending = 0                   # naplánovaná nebo otevřená okna s chybou
     _dialog_after_errors = None           # (okno, argumenty) dialogu připojení otevřeného po nich
+    _connect_dlg = None                   # právě otevřený dialog připojení (nejvýš jeden)
 
     def __init__(self):
         super().__init__()
@@ -1965,7 +1972,7 @@ class MainWindow(QMainWindow):
         # F9 nesmí zvětšit minimální šířku okna (maximalizované by přetáhlo přes okraj): tlačítko
         # má stejnou šířku pro oba texty a místo pro ukazatel nahrávání uvolní popisky zařízení
         # a nejklidnějšího kanálu (při nahrávání se smějí zkrátit úplně); ukazatel se při
-        # nedostatku místa zkrátí na čas („● REC 12:34“)
+        # nedostatku místa zkrátí na čas („● REC 12:34“, při velkém písmu až „● 12:34“)
         self._bar = h
         self.lbl_rec = ElidedLabel("", min_width=0)
         font = self.lbl_rec.font()
@@ -1974,7 +1981,8 @@ class MainWindow(QMainWindow):
         self.lbl_rec.setStyleSheet("color:#c00000;")
         self.lbl_rec.hide()
         # popisky zařízení a nejklidnějšího kanálu uvolní při nahrávání místo pro zkrácený ukazatel
-        need = self.lbl_rec.fontMetrics().horizontalAdvance(REC_SAMPLE) + 2 + max(h.spacing(), 0)
+        fm = self.lbl_rec.fontMetrics()      # číslice nemusí být stejně široké – nejširší z nich
+        need = max(fm.horizontalAdvance(REC_SAMPLE.format(d=d)) for d in "0123456789") + 2 + max(h.spacing(), 0)
         self._bar_label_min = max(BAR_LABEL_MIN, (need + 1) // 2)
         for lbl in (self.lbl_device, self.lbl_best):
             lbl.set_min_width(self._bar_label_min)
@@ -2123,16 +2131,28 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ zdroje
     def open_connect_dialog(self, state: dict | None = None, startup: bool = False) -> bool:
-        """Při startu aplikace (`startup`) zavře zrušení dialogu celé okno."""
-        dlg = ConnectDialog(self, state)
-        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.kind:
+        """Při startu aplikace (`startup`) zavře zrušení dialogu celé okno.
+
+        Dialog je jen jeden: když už je otevřený (třeba pod oknem s chybou), jen se vyzvedne."""
+        if MainWindow._connect_dlg is not None:
+            MainWindow._connect_dlg.raise_()
+            MainWindow._connect_dlg.activateWindow()
+            return False
+        dlg = MainWindow._connect_dlg = ConnectDialog(self, state)
+        try:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted and dlg.kind
+        finally:
+            MainWindow._connect_dlg = None
+        # okno mohlo být mezitím nahrazeno (změna jazyka) – výsledek patří tomu, které je teď hlavní
+        win = self if MainWindow.current is None or MainWindow.current is self else MainWindow.current
+        if not accepted:
             if startup:
-                self.close()
+                win.close()
             return False
         if dlg.kind == "language":
-            self.change_language(dlg.arg, dialog_state=dlg.state(), startup=startup)
+            win.change_language(dlg.arg, dialog_state=dlg.state(), startup=startup)
             return True
-        self.start(dlg.kind, dlg.arg)
+        win.start(dlg.kind, dlg.arg)
         return True
 
     def change_language(self, code: str, dialog_state: dict | None = None, startup: bool = False):
@@ -2498,7 +2518,7 @@ class MainWindow(QMainWindow):
                 MainWindow._dialog_after_errors = None
                 win.open_connect_dialog(*later[1])
             else:
-                win.open_connect_dialog()
+                win.open_connect_dialog()        # už otevřený dialog (pod chybou) se jen vyzvedne
 
     def _on_finished(self, gen):
         if gen == self.gen:
@@ -2720,7 +2740,7 @@ class MainWindow(QMainWindow):
             h, rest = divmod(secs, 3600)
             t = f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60}:{rest % 60:02d}"
             self.lbl_rec.setText(tr("● REC {t} · {n} frames", t=t, n=fmt_num(self._rec_frames)))
-            self.lbl_rec.set_short(f"● REC {t}")
+            self.lbl_rec.set_short(f"● REC {t}", f"● {t}")
             self.lbl_rec.set_tip(self.recorder.path)
 
     def save_collected_dialog(self):

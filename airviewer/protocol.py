@@ -147,10 +147,13 @@ def parse_range(val: str):
 
 
 def _num(text: str):
+    """Číslo v rozumných mezích, jinak None (inf/nan ani nesmyslně velké hodnoty od zařízení se
+    nepoužijí – frekvence v Hz jsou nejvýš ~1e10, v MHz se násobí 1e6)."""
     try:
-        return float(text)
+        x = float(text)
     except ValueError:
         return None
+    return x if math.isfinite(x) and abs(x) < 1e12 else None
 
 
 def parse_configuration(val: str) -> dict:
@@ -168,16 +171,17 @@ def parse_configuration(val: str) -> dict:
         if not items or any(len(p) != 3 for p in items):
             continue
         firsts = [_num(p[0]) for p in items]
-        if any(x is None for x in firsts):
+        seconds = [_num(p[1]) for p in items]
+        if any(x is None for x in firsts + seconds):
             continue
         if all(x > 1e7 for x in firsts):              # pásma: od_Hz|do_Hz|název
-            cfg["bands"] = [(float(p[0]) / 1e6, float(p[1]) / 1e6, p[2]) for p in items]
+            cfg["bands"] = [(a / 1e6, b / 1e6, p[2]) for a, b, p in zip(firsts, seconds, items)]
             res = _num(fields[i + 1]) if i + 1 < len(fields) else None
             if res and 1e3 <= res <= 1e8:
                 cfg["resolution_mhz"] = res / 1e6
         else:                                          # kanály: číslo|frekvence_Hz|šířka_Hz
             try:
-                cfg["channels"] = [(int(p[0]), float(p[1]) / 1e6) for p in items]
+                cfg["channels"] = [(int(p[0]), b / 1e6) for b, p in zip(seconds, items)]
             except ValueError:
                 pass
     tail = [_num(f) for f in fields[-3:]]
@@ -981,6 +985,8 @@ class LiveSource(Source):
         last_nr = None
         new_frames = placeholders = not_ready = unanswered = lost_total = restarts = stalls = 0
         conn_frames = 0          # nové snímky na tomto spojení a rozsahu (nové spojení = sken od začátku)
+        conn_replied = False     # zařízení na tomto spojení už něco odpovědělo
+        deadline_cut = False     # spojení se přerušilo podle doby průchodu (first_lat), ne podle ticha
         first_lat = None         # za kolik s po START SCAN přišel první snímek tohoto rozsahu
         seq = FIRST_FRAME_SEQ
         pacer = PollPacer()
@@ -1005,6 +1011,7 @@ class LiveSource(Source):
                 pacer = PollPacer()          # jiný rozsah = jiné tempo snímků
                 last_nr = first_lat = None
                 new_frames = placeholders = unanswered = conn_frames = 0
+                conn_replied = False
                 t_new = t_reply = time.monotonic()
                 continue
 
@@ -1028,7 +1035,7 @@ class LiveSource(Source):
                         stalled = silent >= cfg.first_stall_timeout
                         if first_lat is not None and not stalled:
                             allow = max(cfg.stall_timeout, 2 * first_lat + cfg.reply_timeout)
-                            stalled = time.monotonic() - self._scan_started >= allow
+                            stalled = deadline_cut = time.monotonic() - self._scan_started >= allow
                     if not stalled:
                         self.sink.status(tr("The device has not responded for {s:.0f} s – asking again…", s=silent))
                         continue
@@ -1042,6 +1049,12 @@ class LiveSource(Source):
                     raise AirViewError(tr("The device stopped sending data.\n{exc}", exc=exc)) from exc
                 restarts += 1
                 self.sink.log(tr("{exc} – opening a new connection ({n}/{max})", exc=exc, n=restarts, max=cfg.max_restarts))
+                if deadline_cut and conn_replied:
+                    # zařízení odpovídalo, jen průchod možná trvá déle než minule – další spojení
+                    # počká dvakrát déle (jinak by se každý delší průchod přerušil na stejném
+                    # místě); od ~22 s rozhoduje už jen ticho (first_stall_timeout)
+                    first_lat *= 2
+                deadline_cut = conn_replied = False
                 ls = self._reconnect()
                 if self._restarted:              # nově spuštěný airView – dobu průchodu změřit znovu
                     first_lat = None
@@ -1061,6 +1074,7 @@ class LiveSource(Source):
                 unanswered = 0
             while line is not None:              # odpověď + další, které už dorazily
                 t_reply = now = time.monotonic()
+                conn_replied = True
                 key, val = split_reply(line)
                 nr = frame_number(val) if key == "FRAME" else None
                 if nr is not None:
