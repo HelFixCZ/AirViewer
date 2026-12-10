@@ -42,6 +42,8 @@ pg.setConfigOptions(imageAxisOrder="row-major", antialias=False)
 
 PMIN, PMAX = -130.0, -10.0           # rozsah osy dBm (waveform / real-time)
 BUSY_DB = finder.BUSY_DB             # vzorek o tolik nad šumem = kanál „vytížený“ (i v hledání frekvence)
+BAR_LABEL_MIN = 45                   # nejmenší šířka popisku zařízení a nejklidnějšího kanálu (px)
+REC_SAMPLE = "● REC 99:59:59"        # ukazatel nahrávání ve zkrácené podobě se vejde i takhle dlouhý
 CHANNEL_HALF_MHZ = 10.0              # statistika kanálu z okna ±10 MHz (20MHz spoj)
 POWER_LEVELS = (-120.0, -20.0)       # barevná škála waterfallu
 PANEL_BG = "#262626"
@@ -164,15 +166,36 @@ def channel_plan(f0: float, f1: float) -> list[ChannelInfo]:
     return [c for c in plan if f0 < c.center + c.box / 2 and c.center - c.box / 2 < f1]
 
 
+def device_channel_plan(freqs, nums, f0: float, f1: float) -> list[ChannelInfo]:
+    """Pás kanálů ze seznamu kanálů zařízení (CONFIGURATION) – pro pásma bez plánu Wi-Fi
+    (M900, M3/M365, 4,9 GHz). V úzkém rozsahu všechny kanály, v širokém (≥ 100 MHz) jen
+    nepřekrývající se 20MHz kanály, jako u 5 GHz."""
+    if freqs is None or nums is None:
+        return []
+    chans = sorted((float(f), n) for f, n in zip(freqs, nums) if f0 <= f <= f1)
+    if not chans:
+        return []
+    gaps = [b[0] - a[0] for a, b in zip(chans, chans[1:]) if b[0] - a[0] > 0.5]
+    spacing = max(5.0, min(gaps)) if gaps else 20.0
+    box = 20.0 if f1 - f0 >= 100 else min(spacing, 20.0)
+    plan: list[ChannelInfo] = []
+    for f, n in chans:
+        if not plan or f - plan[-1].center >= box - 1e-6:
+            plan.append(ChannelInfo(n, f, box))
+    return plan
+
+
 def channel_stats(plan: list[ChannelInfo], x: np.ndarray, model: "SpectrumModel",
                   half: float = CHANNEL_HALF_MHZ) -> ChannelInfo | None:
     """Doplní statistiku kanálů z nasbíraných dat; vrátí nejklidnější kanál.
 
     Počítá se z okna ±`half` MHz (šířka 20MHz spoje), kanál s méně než polovinou okna
     v naskenovaném rozsahu zůstane bez statistiky. Nejklidnější = nejmenší vytížení,
-    při shodě nižší průměrná úroveň; kanál 14 se nedoporučuje (v Evropě nepovolený)."""
+    při shodě nižší průměrná úroveň; přednost má kanál v bezlicenčním pásmu (ne 14, ne nad
+    5875 MHz) a pak kanál, jehož okno je naskenované celé (u okraje rozsahu může být rušení
+    právě v nenaskenované části) – když v rozsahu žádný takový není, pak kterýkoli."""
     step = float(x[1] - x[0]) if len(x) > 1 else 1.0
-    best = None
+    best = best_key = None
     for c in plan:
         c.occ = c.avg = c.mx = None
         a, b = np.searchsorted(x, [c.center - half, c.center + half])
@@ -186,14 +209,30 @@ def channel_stats(plan: list[ChannelInfo], x: np.ndarray, model: "SpectrumModel"
         c.occ = float(model.busy[a:b].sum()) / total
         c.avg = float(10 * np.log10(np.mean(10 ** (model.avg[a:b][seen].astype(np.float64) / 10))))
         c.mx = float(model.maxv[a:b][seen].max())
-        if c.num != 14 and (best is None or (round(c.occ * 100), c.avg) < (round(best.occ * 100), best.avg)):
-            best = c
+        whole = x[0] - step <= c.center - half and c.center + half <= x[-1] + step
+        tier = (0 if finder.licence_free(c.center - half, c.center + half) else 2) + (0 if whole else 1)
+        key = (tier, round(c.occ * 100), c.avg)
+        if best_key is None or key < best_key:
+            best, best_key = c, key
     return best
 
 
 # --------------------------------------------------------------------------- #
 #  Data
 # --------------------------------------------------------------------------- #
+NOISE_SPREAD_DB = 12.0               # čistý šum: medián je asi 9 dB (95 % snímků do 12 dB) nad 10. percentilem
+
+
+def frame_floor(vals: np.ndarray) -> float:
+    """Odhad šumového dna ze snímku (jen platné hodnoty).
+
+    Medián – dokud signály nezaberou víc než polovinu binů. Při úzkém rozsahu kolem stále
+    vysílajících spojů by medián byl úroveň signálu (vytížení pak všude 0 %), proto nejvýš
+    10. percentil + typický rozptyl šumu; u běžného snímku vychází medián jako dřív."""
+    p10, med = np.percentile(vals, (10, 50))
+    return float(min(med, p10 + NOISE_SPREAD_DB))
+
+
 class SpectrumModel:
     def __init__(self, max_rows: int = 3000):
         self.max_rows = max_rows
@@ -237,7 +276,7 @@ class SpectrumModel:
         np.maximum(self.maxv, vals, out=self.maxv)
         if valid.any():
             # šum = medián snímku; dolů hned, nahoru pomalu (plné pásmo signálů ho nezvedne)
-            med = float(np.median(vals[valid]))
+            med = frame_floor(vals[valid])
             self.floor = med if self.floor is None or med < self.floor else self.floor + 0.02 * (med - self.floor)
             self.busy += valid & (vals > self.floor + BUSY_DB)
         self.rows[self.head] = vals
@@ -275,17 +314,46 @@ class Bridge(QObject):
 
 
 class BridgeSink(Sink):
-    def __init__(self, bridge: Bridge, gen: int):
-        self.b, self.g = bridge, gen
+    """Události zdroje (pracovní vlákno) → signály Bridge okna; každá nese číslo generace.
 
-    def status(self, text): self.b.status.emit(self.g, text)
-    def device(self, text): self.b.device.emit(self.g, text)
-    def config(self, cfg): self.b.devconfig.emit(self.g, dict(cfg))
-    def range(self, lo, hi): self.b.scan_range.emit(self.g, float(lo), float(hi))
-    def frame(self, ts, nr, values): self.b.frame.emit(self.g, float(ts), nr, values)
-    def log(self, text): self.b.log.emit(self.g, text)
-    def error(self, text): self.b.error.emit(self.g, text)
-    def finished(self): self.b.finished.emit(self.g)
+    Při změně jazyka se běžící zdroj předá novému oknu: `hold()` události podrží, staré okno
+    zpracuje, co už má ve frontě, a `retarget()` podržené pošle novému oknu – nic se neztratí
+    ani nepřehází."""
+
+    def __init__(self, bridge: Bridge, gen: int):
+        self._lock = threading.Lock()
+        self._target = (bridge, gen)
+        self._held: list | None = None
+
+    def hold(self) -> None:
+        with self._lock:
+            if self._held is None:
+                self._held = []
+
+    def retarget(self, bridge: Bridge, gen: int) -> None:
+        """Další události půjdou jinému oknu; podržené se mu doručí hned (volá vlákno GUI)."""
+        with self._lock:
+            self._target = (bridge, gen)
+            held, self._held = self._held, None
+        for name, args in held or ():
+            getattr(bridge, name).emit(gen, *args)
+
+    def _emit(self, name: str, *args) -> None:
+        with self._lock:
+            if self._held is not None:
+                self._held.append((name, args))
+                return
+            bridge, gen = self._target
+            getattr(bridge, name).emit(gen, *args)    # do jiného vlákna jen zařadí do fronty
+
+    def status(self, text): self._emit("status", text)
+    def device(self, text): self._emit("device", text)
+    def config(self, cfg): self._emit("devconfig", dict(cfg))
+    def range(self, lo, hi): self._emit("scan_range", float(lo), float(hi))
+    def frame(self, ts, nr, values): self._emit("frame", float(ts), nr, values)
+    def log(self, text): self._emit("log", text)
+    def error(self, text): self._emit("error", text)
+    def finished(self): self._emit("finished")
 
 
 # --------------------------------------------------------------------------- #
@@ -416,12 +484,16 @@ class SeriesLegend(QWidget):
             self._rects.append(QRectF(x, 0, tw + 20, h))
             x += tw + 32
 
+    def set_visible(self, i: int, on: bool) -> None:
+        if self.visible[i] != on:
+            self.visible[i] = on
+            self.update()
+            self.toggled.emit(i, on)
+
     def mousePressEvent(self, ev):
         for i, rect in enumerate(self._rects):
             if rect.contains(ev.position()):
-                self.visible[i] = not self.visible[i]
-                self.update()
-                self.toggled.emit(i, self.visible[i])
+                self.set_visible(i, not self.visible[i])
                 return
 
 
@@ -520,24 +592,67 @@ class ChannelStrip(pg.GraphicsObject):
 class ElidedLabel(QLabel):
     """Popisek, který se při nedostatku místa zkrátí „…“; celý text je pak v tooltipu."""
 
-    def __init__(self, text: str = "", tip: str = ""):
+    def __init__(self, text: str = "", tip: str = "", min_width: int = 60):
         super().__init__(text)
+        self._min_width = min_width
+        self._short = ""                    # kratší podoba textu, když se celý nevejde
+        self.set_tip(tip)
+
+    def set_min_width(self, width: int) -> None:
+        if width != self._min_width:
+            self._min_width = width
+            self.updateGeometry()
+
+    def set_short(self, text: str) -> None:
+        if text != self._short:
+            self._short = text
+            self.update()
+
+    def set_tip(self, tip: str) -> None:
         self._tip = tip
         self.setToolTip(tip)
+        self.update()
 
     def minimumSizeHint(self):
         hint = super().minimumSizeHint()
-        return QSize(min(hint.width(), 60), hint.height())
+        return QSize(min(hint.width(), getattr(self, "_min_width", 60)), hint.height())
 
     def paintEvent(self, _ev):
         p = QPainter(self)
         rect = self.contentsRect()
-        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        fm = self.fontMetrics()
+        text = self.text()
+        if self._short and fm.horizontalAdvance(text) > rect.width() >= fm.horizontalAdvance(self._short):
+            text = self._short
+        else:
+            text = fm.elidedText(text, Qt.TextElideMode.ElideRight, rect.width())
         self.style().drawItemText(p, rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                                   self.palette(), self.isEnabled(), text, self.foregroundRole())
         tip = self._tip if text == self.text() else "\n\n".join(t for t in (self.text(), self._tip) if t)
         if self.toolTip() != tip:
             self.setToolTip(tip)
+
+
+class CounterLabel(QLabel):
+    """Počítadlo v horní liště – šířka podle vzorového (nejdelšího obvyklého) textu, aby rostoucí
+    číslo nezvětšovalo minimální šířku okna (okno u minimální šířky by se samo rozšiřovalo)."""
+
+    def __init__(self, text: str, sample: str):
+        super().__init__(text)
+        self._sample = sample
+
+    def _wide(self, size: QSize) -> QSize:
+        m = self.contentsMargins()
+        fm = self.fontMetrics()
+        w = (max(fm.horizontalAdvance(self._sample), fm.boundingRect(self._sample).width()) + 1
+             + m.left() + m.right() + 2 * self.margin())
+        return QSize(max(size.width(), w), size.height())
+
+    def sizeHint(self):
+        return self._wide(super().sizeHint())
+
+    def minimumSizeHint(self):
+        return self._wide(super().minimumSizeHint())
 
 
 class RangeSpin(QDoubleSpinBox):
@@ -1428,7 +1543,8 @@ class FinderDialog(QDialog):
         self.list_panel.title.setText(tr("Best non-overlapping {w} MHz channels", w=f"{width:g}"))
         cands = self._cands = self._results.get(width, [])
         self._by_key = {self._key(c.center): c for c in cands}
-        self._options = finder.distinct(cands)
+        # seznam, pás i „Nejlepší“ jen z kanálů v bezlicenčních pásmech (graf ukazuje celý rozsah)
+        self._options = finder.distinct(finder.recommendable(cands))
         self._boxes = [StripBox(i + 1, c.center, c.width, excess_color(c.excess))
                        for i, c in enumerate(self._options)]
         if not cands:
@@ -1451,7 +1567,7 @@ class FinderDialog(QDialog):
             self.vb.setXRange(*rng, padding=0)
         self._fit_y()
 
-        best = cands[0]
+        best = self._options[0]
         self.lbl_best.setText(tr("Best: {f} MHz{ch}", f=fmt_num(best.center), ch=self._ch_text(best.center)))
         if self._pinned not in self._by_key:
             self._pinned = self._key(best.center)
@@ -1584,8 +1700,8 @@ class FinderDialog(QDialog):
         d["range"].setText(f"{self._mhz(c.lo)}–{self._mhz(c.hi)} MHz")
         d["busy"].setText(tr("{p} % of the time", p=fmt_num(c.busy * 100, 1)))
         d["peak"].setText(f"{fmt_num(c.mx)} dBm")
-        d["dfs"].setText(tr("yes ({lo}–{hi} MHz)", lo=fmt_num(finder.DFS_MHZ[0]), hi=fmt_num(finder.DFS_MHZ[1]))
-                         if c.dfs else tr("no"))
+        dfs = finder.dfs_band(c.lo, c.hi)
+        d["dfs"].setText(tr("yes ({lo}–{hi} MHz)", lo=fmt_num(dfs[0]), hi=fmt_num(dfs[1])) if dfs else tr("no"))
         sig = self.sp_signal.value()
         for i, level in enumerate((c.median, c.p90)):
             rate = self._rate(c, level)
@@ -1596,7 +1712,10 @@ class FinderDialog(QDialog):
             d[f"mod{i}"].setText(rate.modulation if rate else "–")
             d[f"mcs{i}"].setText(str(rate.mcs) if rate else "–")
         radio = "1×1" if self.seg_streams.value() == 1 else "2×2 MIMO"
-        d["note"].setText(tr("Estimate for signal {sig} dBm, {radio}.", sig=sig, radio=radio))
+        note = tr("Estimate for signal {sig} dBm, {radio}.", sig=sig, radio=radio)
+        if not c.allowed:
+            note = tr("Outside the licence-free bands (2400–2483.5, 5150–5350 and 5470–5875 MHz).") + "\n" + note
+        d["note"].setText(note)
 
     # ------------------------------------------------------------ ovládání
     def _width_changed(self, width) -> None:
@@ -1686,6 +1805,13 @@ class FinderDialog(QDialog):
         super().done(r)
 
 
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                                # soubor (zatím) neexistuje
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 def save_frames(path: str, rows: np.ndarray, ts: np.ndarray, config_raw: str | None,
                 range_hz: tuple[float, float]) -> int:
     """Uloží nasbírané snímky jako nahrávku .dat (přehraje ji Play recording); vrátí počet snímků."""
@@ -1714,6 +1840,8 @@ QSplitter::handle {{ background:#5a5a5a; }}
 
 class MainWindow(QMainWindow):
     current: MainWindow | None = None     # okno se při změně jazyka nahradí novým
+    _errors_pending = 0                   # naplánovaná nebo otevřená okna s chybou
+    _dialog_after_errors = None           # (okno, argumenty) dialogu připojení otevřeného po nich
 
     def __init__(self):
         super().__init__()
@@ -1734,6 +1862,8 @@ class MainWindow(QMainWindow):
 
         self.gen = 0
         self.source = None
+        self._sink: BridgeSink | None = None
+        self._device_text = ""
         self.last_conn = None
         self.model = SpectrumModel()
         self.range_mhz: tuple[float, float] | None = None
@@ -1777,13 +1907,14 @@ class MainWindow(QMainWindow):
         bar.setObjectName("infobar")
         h = QHBoxLayout(bar)
         h.setContentsMargins(8, 3, 6, 3)
-        self.lbl_device = ElidedLabel(tr("Device: not connected"))
-        self.lbl_frames = QLabel(tr("Frames: {n}", n=0))
-        self.lbl_fps = QLabel(f"FPS: {fmt_num(0, 1)}")
+        self.lbl_device = ElidedLabel(tr("Device: not connected"), min_width=BAR_LABEL_MIN)
+        self.lbl_frames = CounterLabel(tr("Frames: {n}", n=0), tr("Frames: {n}", n=99999))
+        self.lbl_fps = CounterLabel(f"FPS: {fmt_num(0, 1)}", f"FPS: {fmt_num(99.9, 1)}")
         self.lbl_best = ElidedLabel(tr("Quietest channel: –"), tr(
             "Channel with the smallest share of time when the level within ±10 MHz of its centre\n"
             "is more than 10 dB above the noise floor (ties: lower average level).\n"
-            "Marked with a white frame in the channel strip of the Real-time View."))
+            "Preferred are channels inside the licence-free bands whose whole ±10 MHz window is scanned.\n"
+            "Marked with a white frame in the channel strip of the Real-time View."), min_width=BAR_LABEL_MIN)
         for i, w in enumerate((self.lbl_device, self.lbl_frames, self.lbl_fps, self.lbl_best)):
             if i:
                 sep = QFrame()
@@ -1831,11 +1962,27 @@ class MainWindow(QMainWindow):
         h.addWidget(self.range_box)
 
         h.addStretch(1)
-        self.lbl_rec = QLabel("")
-        self.lbl_rec.setStyleSheet("color:#c00000; font-weight:bold;")
+        # F9 nesmí zvětšit minimální šířku okna (maximalizované by přetáhlo přes okraj): tlačítko
+        # má stejnou šířku pro oba texty a místo pro ukazatel nahrávání uvolní popisky zařízení
+        # a nejklidnějšího kanálu (při nahrávání se smějí zkrátit úplně); ukazatel se při
+        # nedostatku místa zkrátí na čas („● REC 12:34“)
+        self._bar = h
+        self.lbl_rec = ElidedLabel("", min_width=0)
+        font = self.lbl_rec.font()
+        font.setBold(True)
+        self.lbl_rec.setFont(font)
+        self.lbl_rec.setStyleSheet("color:#c00000;")
         self.lbl_rec.hide()
+        # popisky zařízení a nejklidnějšího kanálu uvolní při nahrávání místo pro zkrácený ukazatel
+        need = self.lbl_rec.fontMetrics().horizontalAdvance(REC_SAMPLE) + 2 + max(h.spacing(), 0)
+        self._bar_label_min = max(BAR_LABEL_MIN, (need + 1) // 2)
+        for lbl in (self.lbl_device, self.lbl_best):
+            lbl.set_min_width(self._bar_label_min)
         h.addWidget(self.lbl_rec)
-        self.btn_rec = QPushButton(tr("● Record"))
+        self.btn_rec = QPushButton(tr("■ Stop"))
+        stop_w = self.btn_rec.sizeHint().width()
+        self.btn_rec.setText(tr("● Record"))
+        self.btn_rec.setMinimumWidth(max(stop_w, self.btn_rec.sizeHint().width()))
         self.btn_rec.setToolTip(tr("Start / stop recording the incoming data to a .dat file (F9)"))
         self.btn_rec.clicked.connect(self.toggle_recording)
         h.addWidget(self.btn_rec)
@@ -1917,6 +2064,9 @@ class MainWindow(QMainWindow):
 
         self.lbl_hover = QLabel("")
         self.statusBar().addPermanentWidget(self.lbl_hover)
+        # poslední zpráva – přechod myší přes menu ji ve stavovém řádku smaže (při změně jazyka)
+        self._status_text = ""
+        self.statusBar().messageChanged.connect(self._remember_status)
         self.statusBar().showMessage(tr("Not connected"))
 
     def _build_menu(self):
@@ -1937,11 +2087,13 @@ class MainWindow(QMainWindow):
         self._act(m_file, tr("E&xit"), self.close, "Ctrl+Q")
 
         m_view = mb.addMenu(tr("&View"))
+        self.panel_actions: list[QAction] = []
         for panel in self.panels:
             title = panel.findChild(QLabel, "panelTitle").text()
             act = QAction(title, self, checkable=True, checked=True)
             act.toggled.connect(panel.setVisible)
             m_view.addAction(act)
+            self.panel_actions.append(act)
         m_view.addSeparator()
         self._act(m_view, tr("&Reset zoom"), self.reset_zoom, "Ctrl+0")
         self._act(m_view, tr("&Clear data"), self.reset_data, "Ctrl+R")
@@ -1986,33 +2138,103 @@ class MainWindow(QMainWindow):
     def change_language(self, code: str, dialog_state: dict | None = None, startup: bool = False):
         """Uloží jazyk a nahradí okno novým, postaveným už v novém jazyce.
 
-        Běžící připojení se naváže znovu (airView na zařízení mezitím běží dál),
-        rozpracovaný dialog připojení se otevře znovu se stejnými údaji."""
+        Nové okno převezme běžící zdroj (nic se znovu nepřipojuje), nasbíraná data, nahrávání
+        i pohled; rozpracovaný dialog připojení se otevře znovu se stejnými údaji."""
         if code == i18n.language() and dialog_state is None:
             return
         i18n.set_language(code)
         QSettings("AirViewer", "AirViewer").setValue("language", i18n.language())
-        conn = self.last_conn if self.source else None
         log_visible = self.log_dialog.isVisible()
-        finder_visible = self.finder_dialog is not None and self.finder_dialog.isVisible()
-        self.stop_source()
+        old_finder = self.finder_dialog if self.finder_dialog is not None and self.finder_dialog.isVisible() else None
+        if old_finder is not None:
+            old_finder.close()                     # uloží rozvržení – nové okno hledání ho převezme
         self._save_window_state()
         win = MainWindow()
-        win.last_conn = self.last_conn
-        win.log_dialog.text.setPlainText(self.log_dialog.text.toPlainText())
-        win.show()
-        MainWindow.current = win
-        self.close()
-        # smazat až po doběhnutí vlákna starého zdroje (signály jdou přes jeho Bridge)
-        QTimer.singleShot(5000, lambda w=self: w.deleteLater())
-        if conn:
-            win.start(*conn)
-        if log_visible:
-            win.show_log()
-        if finder_visible:
-            win.show_finder()
+        sink = win.adopt(self)
+        try:
+            win.show()
+            MainWindow.current = win
+            self.close()                           # zdroj i nahrávání už patří novému oknu
+            QTimer.singleShot(5000, lambda w=self: w.deleteLater())
+            if log_visible:
+                win.show_log()
+            if old_finder is not None:
+                fd = win.finder_dialog = FinderDialog(win)
+                fd._results, fd._span, fd._pinned = old_finder._results, old_finder._span, old_finder._pinned
+                fd._show()
+                win.show_finder()
+        finally:
+            # podržené události zdroje (i chyba s dialogem) až teď – do zobrazeného nového okna
+            if sink is not None:
+                sink.retarget(win.bridge, win.gen if sink is win._sink else -1)
         if dialog_state is not None:
-            QTimer.singleShot(0, lambda: win.open_connect_dialog(dialog_state, startup))
+            if MainWindow._errors_pending:         # dialog až po oknech s chybou, ne pod nimi
+                MainWindow._dialog_after_errors = (win, (dialog_state, startup))
+            else:
+                QTimer.singleShot(0, lambda: win.open_connect_dialog(dialog_state, startup))
+
+    def adopt(self, old: MainWindow) -> BridgeSink | None:
+        """Převezme od nahrazovaného okna (změna jazyka) běžící zdroj, data, nahrávání a pohled.
+
+        Vrátí podržený BridgeSink převzatého zdroje: jeho události čekají, dokud ho volající
+        po výměně oken nepřesměruje (retarget) – nic se neztratí ani nepřehází."""
+        held: list[BridgeSink] = []
+        # staré okno zpracuje, co mu zdroj už poslal (konfigurace, rozsah, snímky ve frontě); přitom
+        # může vzniknout nový zdroj (chybové okno → Připojit…) – pak se podrží a dočte i ten
+        while True:
+            if old.source is not None and old._sink is not None and old._sink not in held:
+                old._sink.hold()                   # vlákno zdroje běží dál, nové události počkají
+                held.append(old._sink)
+            QApplication.sendPostedEvents(old, QEvent.Type.MetaCall)
+            if old.source is None or old._sink is None or old._sink in held:
+                break
+        self.gen = old.gen + 1
+        sink = None
+        if old.source is not None and old._sink is not None:
+            self.source, old.source = old.source, None
+            self._sink, old._sink = old._sink, None
+            sink = self._sink
+        old.gen = self.gen + 1                     # co by ještě dorazilo starému oknu, se zahodí
+        for stale in held:
+            if stale is not sink:                  # zdroj, který mezitím skončil – zahodí se
+                stale.retarget(old.bridge, -1)
+        self.recorder, old.recorder = old.recorder, None
+        self._rec_frames, self._rec_t0 = old._rec_frames, old._rec_t0
+        self.last_conn = old.last_conn
+        self._had_error = old._had_error
+        self.model, self.frame_times = old.model, old.frame_times
+        self.devcfg, self._range_hz = old.devcfg, old._range_hz
+        self._ch_freqs, self._ch_nums = old._ch_freqs, old._ch_nums
+        self.log_dialog.text.setPlainText(old.log_dialog.text.toPlainText())
+        # texty od zdroje vznikly ve starém jazyce – přeloží se, pokud jde o známý text
+        if old._device_text:
+            self._on_device(self.gen, i18n.retranslate(old._device_text))
+        else:
+            self.lbl_device.setText(i18n.retranslate(old.lbl_device.text()))
+        if "min_mhz" in self.devcfg:
+            for sp in (self.sp_from, self.sp_to):
+                sp.setRange(self.devcfg["min_mhz"], self.devcfg["max_mhz"])
+        self._build_presets(self.devcfg)
+        self._set_range_fields(old.sp_from.value(), old.sp_to.value())
+        self.range_box.setEnabled(bool(self.source is not None and self.source.supports_range))
+        self.range_mhz = old.range_mhz
+        if self.range_mhz:
+            for pw in self.plots.values():
+                pw.getPlotItem().getViewBox().setLimits(xMin=self.range_mhz[0], xMax=self.range_mhz[1],
+                                                        minXRange=1.0)
+            self._set_x_range(*old.pw_wf.getPlotItem().getViewBox().viewRange()[0])
+        for act, old_act in zip(self.panel_actions, old.panel_actions):
+            act.setChecked(old_act.isChecked())
+        for i, on in enumerate(old.legend_rt.visible):
+            if not on:
+                self.legend_rt.set_visible(i, False)
+        msg = old.statusBar().currentMessage() or old._status_text
+        if msg:
+            self.statusBar().showMessage(i18n.retranslate(msg))
+        self._update_rec_label()
+        self.dirty = self.model.n > 0
+        self._render()
+        return sink
 
     def _menu_replay(self):
         res = ask_replay(self)
@@ -2026,15 +2248,19 @@ class MainWindow(QMainWindow):
             self.open_connect_dialog()
 
     def start(self, kind: str, arg) -> None:
-        self.stop_source()
+        # nahrávání běží dál přes Reconnect (F5) a nové připojení se stejnými údaji – zapíše se
+        # znovu CONFIGURATION a SCAN RANGE; s jiným zdrojem (a při přehrávání) skončí
+        keep_rec = self.recorder is not None and kind != "replay" and (kind, arg) == self.last_conn
+        self.stop_source(keep_recording=keep_rec)
         rec_folder = ""
         self._range_hz = None
         self.gen += 1
-        sink = BridgeSink(self.bridge, self.gen)
+        sink = self._sink = BridgeSink(self.bridge, self.gen)
         self.last_conn = (kind, arg)
         self.range_mhz = None
         self._had_error = False
         self.reset_data()
+        self._device_text = ""
         self.lbl_device.setText(tr("Device: …"))
         if kind == "live":
             cfg: LiveConfig = arg
@@ -2053,12 +2279,12 @@ class MainWindow(QMainWindow):
                     notes.append(tr("Cannot create a file in folder {folder}: {exc}", folder=folder, exc=exc))
                     path = ""
                 cfg = dataclasses.replace(cfg, **{field: path})
-            src = LiveSource(sink, cfg)
             self.log_dialog.append(tr("=== Connecting to {host} ===", host=cfg.host))
-            if cfg.debug_path:
-                self.log_dialog.append(tr("Debug log (everything from the device): {path}", path=cfg.debug_path))
             for note in notes:
                 self.log_dialog.append(note)
+            src = LiveSource(sink, cfg)     # zápis do ladicího logu může hned selhat (plný disk) – hlásí se sám
+            if src.dbg is not None and src.dbg.failed is None:
+                self.log_dialog.append(tr("Debug log (everything from the device): {path}", path=cfg.debug_path))
         elif kind == "demo":
             src = DemoSource(sink)
             self.log_dialog.append("=== Demo ===")
@@ -2076,12 +2302,14 @@ class MainWindow(QMainWindow):
         if kind == "live" and rec_folder:
             self.start_recording(rec_folder)
 
-    def stop_source(self) -> None:
-        self.stop_recording()
+    def stop_source(self, keep_recording: bool = False) -> None:
+        if not keep_recording:
+            self.stop_recording()
         if self.source:
             src, self.source = self.source, None
             src.stop()
             src.join(1.5)
+        self._sink = None
         self.gen += 1          # signály starého zdroje se ignorují
         self.range_box.setEnabled(False)
 
@@ -2092,12 +2320,23 @@ class MainWindow(QMainWindow):
             self.log_dialog.append(tr("Disconnected by user"))
 
     # ------------------------------------------------------------ signály
+    def event(self, ev):
+        # akce nemají status tip – přejetí přes menu by jinak stavový řádek natrvalo vymazalo
+        if ev.type() == QEvent.Type.StatusTip and not ev.tip():
+            return True
+        return super().event(ev)
+
+    def _remember_status(self, text: str) -> None:
+        if text:
+            self._status_text = text
+
     def _on_status(self, gen, text):
         if gen == self.gen:
             self.statusBar().showMessage(text)
 
     def _on_device(self, gen, text):
         if gen == self.gen:
+            self._device_text = text
             self.lbl_device.setText(tr("Device: {text}", text=text))
             self.setWindowTitle(f"AirViewer – {text}")
 
@@ -2219,15 +2458,47 @@ class MainWindow(QMainWindow):
         self._had_error = True
         self.statusBar().showMessage(tr("Error: {msg}", msg=text.splitlines()[0]))
         self.log_dialog.append(tr("ERROR: {msg}", msg=text))
-        box = QMessageBox(QMessageBox.Icon.Critical, tr("AirViewer – error"), text, parent=self)
+        # okno s chybou až po návratu do smyčky událostí – ne uprostřed předávání zdroje novému
+        # oknu při změně jazyka; ukáže se v okně, které je v tu chvíli hlavní
+        MainWindow._errors_pending += 1
+        QTimer.singleShot(0, lambda w=self: MainWindow._error_box(text, w))
+
+    @staticmethod
+    def _error_box(text: str, fallback: MainWindow) -> None:
+        try:
+            MainWindow._show_error_box(text, fallback)
+        finally:
+            MainWindow._errors_pending -= 1
+            later = MainWindow._dialog_after_errors
+            if not MainWindow._errors_pending and later is not None:
+                MainWindow._dialog_after_errors = None
+                if later[0] is MainWindow.current:
+                    QTimer.singleShot(0, lambda: later[0].open_connect_dialog(*later[1]))
+
+    @staticmethod
+    def _show_error_box(text: str, fallback: MainWindow) -> None:
+        win = MainWindow.current or fallback
+        try:
+            if win is None or not win.isVisible():
+                return
+        except RuntimeError:                       # okno už je zrušené
+            return
+        box = QMessageBox(QMessageBox.Icon.Critical, tr("AirViewer – error"), text, parent=win)
         btn_log = box.addButton(tr("Show log"), QMessageBox.ButtonRole.ActionRole)
         btn_retry = box.addButton(tr("Connect…"), QMessageBox.ButtonRole.AcceptRole)
         box.addButton(tr("Close"), QMessageBox.ButtonRole.RejectRole)
         box.exec()
+        if MainWindow.current is not win:          # mezitím (z jiného dialogu) změna jazyka
+            return
         if box.clickedButton() is btn_log:
-            self.show_log()
+            win.show_log()
         elif box.clickedButton() is btn_retry:
-            self.open_connect_dialog()
+            later = MainWindow._dialog_after_errors
+            if later is not None and later[0] is win:    # rozpracovaný dialog ze změny jazyka
+                MainWindow._dialog_after_errors = None
+                win.open_connect_dialog(*later[1])
+            else:
+                win.open_connect_dialog()
 
     def _on_finished(self, gen):
         if gen == self.gen:
@@ -2287,13 +2558,17 @@ class MainWindow(QMainWindow):
         self.c_cur.setData(x, m.current)
         self.c_avg.setData(x, m.avg)
         self.c_max.setData(x, m.maxv)
-        if self._plan_range != self.range_mhz:
-            self._plan_range = self.range_mhz
-            self._plan = channel_plan(*self.range_mhz)
+        plan_key = (self.range_mhz, None if self._ch_freqs is None
+                    else (tuple(self._ch_freqs), tuple(self._ch_nums)))
+        if self._plan_range != plan_key:
+            self._plan_range = plan_key
+            self._plan = (channel_plan(*self.range_mhz)
+                          or device_channel_plan(self._ch_freqs, self._ch_nums, *self.range_mhz))
         best = channel_stats(self._plan, x, m)
         self.ch_strip.set_data(self._plan, best)
         self.lbl_best.setText(tr("Quietest channel: {ch} ({mhz} MHz, busy {occ} %)", ch=best.num,
-                                 mhz=fmt_num(best.center), occ=fmt_num(best.occ * 100, 1))
+                                 mhz=fmt_num(best.center, 0 if best.center == int(best.center) else 1),
+                                 occ=fmt_num(best.occ * 100, 1))
                               if best else tr("Quietest channel: –"))
         self.lbl_frames.setText(tr("Frames: {n}", n=m.count))
 
@@ -2390,6 +2665,8 @@ class MainWindow(QMainWindow):
             self._rec_write(f"CONFIGURATION: {self.devcfg['raw']}")
         if self._range_hz:
             self._rec_write(format_range(*self._range_hz))
+        if self.recorder is None:                  # zápis hlavičky selhal (plný disk…) – zpráva už je
+            return False
         self.log_dialog.append(tr("Recording data to {path}", path=path))
         self.statusBar().showMessage(tr("Recording data to {path}", path=path))
         self._update_rec_label()
@@ -2409,11 +2686,18 @@ class MainWindow(QMainWindow):
         self._update_rec_label()
 
     def _rec_write(self, line: str, ts: float | None = None) -> None:
+        rec = self.recorder
+        if rec is None:
+            return
         try:
-            self.recorder.write(line, ts)
+            rec.write(line, ts)
         except OSError as exc:
-            path = self.recorder.path
+            path = rec.path
             self.recorder = None
+            try:
+                rec.close()
+            except OSError:
+                pass
             self._update_rec_label()
             msg = tr("Recording stopped – writing to {path} failed: {exc}", path=path, exc=exc)
             self.log_dialog.append(msg)
@@ -2421,30 +2705,49 @@ class MainWindow(QMainWindow):
 
     def _update_rec_label(self) -> None:
         on = self.recorder is not None
-        self.btn_rec.setText(tr("■ Stop recording") if on else tr("● Record"))
+        self.btn_rec.setText(tr("■ Stop") if on else tr("● Record"))
         self.act_rec.setText(tr("Stop &recording") if on else tr("Start &recording"))
-        self.lbl_rec.setVisible(on)
+        if on == self.lbl_rec.isHidden():
+            if on:       # místo pro ukazatel vezme popiskům – minimální šířka okna se nezvětší
+                freed = sum(min(lbl.sizeHint().width(), lbl._min_width)
+                            for lbl in (self.lbl_device, self.lbl_best)) - max(self._bar.spacing(), 0)
+                self.lbl_rec.set_min_width(max(0, freed))
+            for lbl in (self.lbl_device, self.lbl_best):
+                lbl.set_min_width(0 if on else self._bar_label_min)
+            self.lbl_rec.setVisible(on)
         if on:
             secs = int(time.monotonic() - self._rec_t0)
-            self.lbl_rec.setText(tr("● REC {t} · {n} frames", t=f"{secs // 60}:{secs % 60:02d}",
-                                    n=fmt_num(self._rec_frames)))
-            self.lbl_rec.setToolTip(self.recorder.path)
+            h, rest = divmod(secs, 3600)
+            t = f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60}:{rest % 60:02d}"
+            self.lbl_rec.setText(tr("● REC {t} · {n} frames", t=t, n=fmt_num(self._rec_frames)))
+            self.lbl_rec.set_short(f"● REC {t}")
+            self.lbl_rec.set_tip(self.recorder.path)
 
     def save_collected_dialog(self):
         m = self.model
         if m.n == 0 or self.range_mhz is None:
             QMessageBox.information(self, "AirViewer", tr("No data collected yet."))
             return
+        # snímky, rozsah a konfiguraci vzít teď – během dialogu se model dál plní (i jiným rozsahem)
         rows, ts = m.waterfall()
+        rows, ts = rows.copy(), ts.copy()
+        rng_hz = self._range_hz or (self.range_mhz[0] * 1e6, self.range_mhz[1] * 1e6)
+        config_raw = self.devcfg.get("raw")
         name = f"airview-{self._source_name()}-{_dt.datetime.now():%Y%m%d-%H%M%S}.dat"
         path, _ = QFileDialog.getSaveFileName(self, tr("Save collected data as recording"),
                                               os.path.join(self._record_folder(), name),
                                               tr("airView recordings (*.dat)"))
         if not path:
             return
+        busy = [p for p in (self.recorder.path if self.recorder else None,
+                            self.source.path if isinstance(self.source, ReplaySource) else None) if p]
+        if any(_same_file(path, p) for p in busy):
+            # přepsáním by se nahrávka zkrátila na posledních 3000 snímků (zápis pokračuje dál)
+            QMessageBox.warning(self, "AirViewer", tr("{path} is being recorded or played right now – "
+                                                      "choose another file name.", path=path))
+            return
         try:
-            n = save_frames(path, rows, ts, self.devcfg.get("raw"),
-                            self._range_hz or (self.range_mhz[0] * 1e6, self.range_mhz[1] * 1e6))
+            n = save_frames(path, rows, ts, config_raw, rng_hz)
         except OSError as exc:
             QMessageBox.warning(self, "AirViewer", tr("The recording could not be saved: {exc}", exc=exc))
             return

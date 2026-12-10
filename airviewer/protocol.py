@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import math
 import os
 import re
 import socket
@@ -140,7 +141,7 @@ def parse_range(val: str):
         lo, hi = (float(x) for x in val.replace(" ", "").split(",")[:2])
     except ValueError:
         return None
-    if hi <= lo:
+    if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
         return None
     return lo, hi
 
@@ -367,23 +368,38 @@ class DebugLog:
     """
     MAX_FULL = 200 * 1024 * 1024
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, on_error=None):
         self.path = path
         self.fh = open(path, "a", encoding="utf-8", errors="replace", newline="\n")
         self.size = 0
         self._last_frame = None
         self._repeats = 0
         self._lock = threading.Lock()
+        self.on_error = on_error         # on_error(exc) jednou, když zápis selže (plný disk…)
+        self.failed: OSError | None = None
 
     def write(self, kind: str, text: str) -> None:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
         line = f"{stamp} {kind:<6} {text}\n"
+        failed = None
         with self._lock:
-            if self.fh.closed:
+            if self.failed is not None or self.fh.closed:
                 return
-            self.fh.write(line)
-            self.fh.flush()
-            self.size += len(line)
+            try:
+                self.fh.write(line)
+                self.fh.flush()
+                self.size += len(line)
+            except OSError as exc:       # plný disk ap.: log se vypne, relace běží dál
+                failed = self.failed = exc
+                self._discard()
+        if failed is not None and self.on_error is not None:
+            self.on_error(failed)
+
+    def _discard(self) -> None:
+        try:
+            self.fh.close()              # zavře soubor, i když dopsání bufferu selže
+        except OSError:
+            pass
 
     def recv(self, line: str) -> None:
         if line.startswith("FRAME"):
@@ -402,7 +418,7 @@ class DebugLog:
 
     def close(self) -> None:
         with self._lock:
-            self.fh.close()
+            self._discard()
 
 
 class _TeeSink:
@@ -420,9 +436,11 @@ class _TeeSink:
     def error(self, text): self.dbg.write("ERROR", text); self.inner.error(text)
 
     def finished(self):
-        self.dbg.write("END", "konec relace")
-        self.dbg.close()
-        self.inner.finished()
+        try:
+            self.dbg.write("END", "konec relace")
+            self.dbg.close()
+        finally:
+            self.inner.finished()           # GUI se o konci dozví vždy
 
 
 class Recorder:
@@ -555,7 +573,7 @@ class LiveSource(Source):
         self.dbg: DebugLog | None = None
         if cfg.debug_path:
             try:
-                self.dbg = DebugLog(cfg.debug_path)
+                self.dbg = DebugLog(cfg.debug_path, on_error=self._debug_log_failed)
             except OSError:
                 self.dbg = None
         if self.dbg:
@@ -570,6 +588,12 @@ class LiveSource(Source):
         self._wanted: tuple[float, float] | None = cfg.range_mhz
         self._raw_logged = 0
         self._scan_started = time.monotonic()
+        self._restarted = False      # airView znovu spuštěný přes airview.cgi (první průchod bývá delší)
+
+    def _debug_log_failed(self, exc: OSError) -> None:
+        # rovnou do GUI – přes _TeeSink by se zápis do logu zkoušel znovu
+        self._ui.log(tr("The debug log could not be written ({exc}) – it is switched off for this connection",
+                        exc=exc))
 
     # ---- vlákno ----
     def work(self) -> None:
@@ -584,11 +608,14 @@ class LiveSource(Source):
         if ls is None:
             if not cfg.skip_login:
                 session = self._login()
+                self._check_halt()
                 self._info = session.device_info()
                 if self._info:
                     self.sink.log(tr("Device: {text}", text=self._info))
                 self.sink.device(self._describe(self._info))
                 self.sink.status(tr("Starting airView on the device…"))
+                # přihlášení trvá i několik sekund – po Odpojit/F5 už rádio zařízení nepřepínat
+                self._check_halt()
                 session.start_airview()
                 self.sink.log(tr("airview.cgi: start=1 sent – the device is switching the radio and may be "
                                  "completely unreachable for a while"))
@@ -612,6 +639,10 @@ class LiveSource(Source):
             self.rec.close()
 
     # ---- pomocné ----
+    def _check_halt(self) -> None:
+        if self.halted:
+            raise AirViewError(tr("Interrupted."))
+
     def _describe(self, info: dict) -> str:
         name = info.get("model") or info.get("hostname") or self.cfg.host
         if info.get("mac"):
@@ -724,9 +755,16 @@ class LiveSource(Source):
         ls = LineSocket(sock)
         with self._lock:
             self._ls = ls
+        if self.halted:                             # stop() přišel během connect() – spojení nezavřel
+            with self._lock:
+                ls.close()
+                self._ls = None
+            return None
         try:
             self._handshake(ls)
         except (OSError, AirViewError) as exc:
+            if self.halted:
+                return None
             self.sink.log(tr("airView port is open, but the connection failed: {exc}", exc=exc))
             with self._lock:
                 ls.close()
@@ -760,7 +798,10 @@ class LiveSource(Source):
         self.sink.log(tr("airView server is not accepting connections – sending airview.cgi start=1 again"))
         try:
             session = self._login()
+            if self.halted:                         # mezitím Odpojit – rádio už nepřepínat
+                return
             session.start_airview()
+            self._restarted = True
         except AuthError:
             raise
         except AirViewError as exc:
@@ -788,6 +829,7 @@ class LiveSource(Source):
                 ls = LineSocket(sock)
                 with self._lock:
                     self._ls = ls
+                self._check_halt()                  # stop() během connect() spojení nezavřel
                 self._handshake(ls)
                 return ls
             except (OSError, AirViewError) as exc:
@@ -837,10 +879,25 @@ class LiveSource(Source):
         elif is_error_reply(line):
             raise AirViewError(tr("The device refused the connection: {line}", line=line))
 
+        full = (self.devcfg["min_mhz"], self.devcfg["max_mhz"]) if "min_mhz" in self.devcfg else None
+        if self._wanted and full:
+            # rozsah zapamatovaný od jiného zařízení (třeba 5 GHz u M2) by zařízení odmítalo
+            # až do vypršení start_timeout – omezit na rozsah, který zařízení v CONFIGURATION hlásí
+            lo, hi = max(self._wanted[0], full[0]), min(self._wanted[1], full[1])
+            if hi - lo < 1:
+                self.sink.log(tr("Range {lo:g}–{hi:g} MHz is outside this device ({dlo:g}–{dhi:g} MHz) – "
+                                 "scanning the full device range", lo=self._wanted[0], hi=self._wanted[1],
+                                 dlo=full[0], dhi=full[1]))
+                self._wanted = None
+            elif (lo, hi) != self._wanted:
+                self.sink.log(tr("Range {lo:g}–{hi:g} MHz limited to {a:g}–{b:g} MHz (device range)",
+                                 lo=self._wanted[0], hi=self._wanted[1], a=lo, b=hi))
+                self._wanted = (lo, hi)
         if self._wanted:
-            candidates = [self._wanted]
-        elif "min_mhz" in self.devcfg:
-            candidates = [(self.devcfg["min_mhz"], self.devcfg["max_mhz"])]
+            # když zařízení rozsah přesto odmítne, raději celý rozsah než opakování do start_timeout
+            candidates = [self._wanted] + ([full] if full and full != self._wanted else [])
+        elif full:
+            candidates = [full]
         else:
             candidates = BAND_RANGES[guess_band(self._info)]
         rng = None
@@ -923,18 +980,31 @@ class LiveSource(Source):
         nodata = self.devcfg.get("nodata", NODATA)
         last_nr = None
         new_frames = placeholders = not_ready = unanswered = lost_total = restarts = stalls = 0
+        conn_frames = 0          # nové snímky na tomto spojení a rozsahu (nové spojení = sken od začátku)
+        first_lat = None         # za kolik s po START SCAN přišel první snímek tohoto rozsahu
         seq = FIRST_FRAME_SEQ
         pacer = PollPacer()
         t_new = t_reply = t_status = time.monotonic()
+        self._restarted = False
         self.sink.status(tr("Waiting for the first frame…"))
         while not self.halted:
             pending = self._take_pending_range()
             if pending:
-                ls = self._change_range(ls, *pending)
+                if conn_frames and unanswered:
+                    # spojení přestalo odpovídat – STOP SCAN by čekal až 45 s; nový rozsah rovnou
+                    # s novým spojením
+                    lo, hi = pending
+                    self.sink.status(tr("Changing range to {lo}–{hi} MHz…", lo=f"{lo:g}", hi=f"{hi:g}"))
+                    self.sink.log(tr("The device is not responding – the new range is set on a new connection"))
+                    self._wanted = (lo, hi)
+                    ls = self._reconnect()
+                else:
+                    ls = self._change_range(ls, *pending)
+                self._restarted = False      # first_lat se níž nuluje tak jako tak
                 seq = FIRST_FRAME_SEQ        # jako čerstvě připojený originální klient
                 pacer = PollPacer()          # jiný rozsah = jiné tempo snímků
-                last_nr = None
-                new_frames = placeholders = unanswered = 0
+                last_nr = first_lat = None
+                new_frames = placeholders = unanswered = conn_frames = 0
                 t_new = t_reply = time.monotonic()
                 continue
 
@@ -949,7 +1019,17 @@ class LiveSource(Source):
                     if self.dbg:
                         self.dbg.write("TCP", tr("no reply within {t:g} s ({n}× in a row, silent for {s:.1f} s) – asking again",
                                                  t=cfg.reply_timeout, n=unanswered, s=silent))
-                    if silent < (cfg.stall_timeout if new_frames else cfg.first_stall_timeout):
+                    stalled = silent >= cfg.stall_timeout
+                    if stalled and not conn_frames:
+                        # před prvním snímkem spojení zařízení prochází pásmo a mlčí (průchod může
+                        # trvat i přes 45 s a zařízení během něj občas odpovídat) – rozhoduje délka
+                        # ticha; je-li známo, jak dlouho průchod trval minule, čeká se navíc nejdéle
+                        # zhruba dvakrát tak dlouho od START SCAN
+                        stalled = silent >= cfg.first_stall_timeout
+                        if first_lat is not None and not stalled:
+                            allow = max(cfg.stall_timeout, 2 * first_lat + cfg.reply_timeout)
+                            stalled = time.monotonic() - self._scan_started >= allow
+                    if not stalled:
                         self.sink.status(tr("The device has not responded for {s:.0f} s – asking again…", s=silent))
                         continue
                     stalls += 1
@@ -963,14 +1043,21 @@ class LiveSource(Source):
                 restarts += 1
                 self.sink.log(tr("{exc} – opening a new connection ({n}/{max})", exc=exc, n=restarts, max=cfg.max_restarts))
                 ls = self._reconnect()
+                if self._restarted:              # nově spuštěný airView – dobu průchodu změřit znovu
+                    first_lat = None
+                    self._restarted = False
                 seq = FIRST_FRAME_SEQ
                 last_nr = None
-                unanswered = 0
+                # zařízení po START SCAN začíná průchod pásmem znovu – první snímek může trvat
+                # déle než stall_timeout, jako po připojení
+                unanswered = placeholders = conn_frames = 0
+                pacer = PollPacer()
                 t_reply = time.monotonic()
                 continue
 
             if unanswered:
                 self.sink.log(tr("The device responds again (after {n} unanswered requests)", n=unanswered))
+                self.sink.status(tr("Scanning…") if conn_frames else tr("Waiting for the first frame…"))
                 unanswered = 0
             while line is not None:              # odpověď + další, které už dorazily
                 t_reply = now = time.monotonic()
@@ -995,7 +1082,7 @@ class LiveSource(Source):
                         if placeholders in (1, 20) or placeholders % 100 == 0:
                             self.sink.log(tr("Frame {nr} has no data yet (all {nodata:g}), waiting… ({n}×)",
                                              nr=nr, nodata=nodata, n=placeholders))
-                        if new_frames == 0 and now - t_status >= 1.0:
+                        if conn_frames == 0 and now - t_status >= 1.0:
                             t_status = now
                             self.sink.status(tr("Waiting for the first frame – the device is sweeping the band… {t:.0f} s",
                                                 t=now - self._scan_started))
@@ -1006,6 +1093,7 @@ class LiveSource(Source):
                             self.dbg.write("PACE", tr("request interval {a:.0f} → {b:.0f} ms",
                                                       a=old_interval * 1000, b=pacer.interval * 1000))
                         new_frames += 1
+                        conn_frames += 1
                         restarts = 0
                         if new_frames <= 5 or new_frames % 100 == 0:
                             empty = int(np.count_nonzero(vals <= nodata))
@@ -1019,7 +1107,9 @@ class LiveSource(Source):
                                     "{stalls}× reconnected, request interval {iv:.0f} ms",
                                     new=new_frames, nr=not_ready, lost=lost_total, stalls=stalls,
                                     iv=pacer.interval * 1000))
-                        if new_frames == 1:
+                        if conn_frames == 1:
+                            lat = now - self._scan_started
+                            first_lat = lat if first_lat is None else max(first_lat, lat)
                             self.sink.status(tr("Scanning…"))
                         t_new = now
                         last_nr = nr
@@ -1160,9 +1250,46 @@ class ReplaySource(Source):
         self.sink.device(tr("Recording {name}", name=os.path.basename(self.path)))
         self.sink.status(tr("Playing recording…"))
         rng = requested = None
+        pending_rng = None                          # SCAN RANGE, ke kterému ještě nepřišel snímek
+        pending_bins = None                         # počet hodnot platný před pending_rng
+        tail = None                                 # poslední řádek bez konce (ts, val)
+        res_mhz = None                              # rozlišení z CONFIGURATION (MHz na hodnotu)
         nodata = NODATA
         last_nr = last_vals = prev_ts = None
         count = 0
+        # Snímek s jiným počtem hodnot bez nového SCAN RANGE / CONFIGURATION je skoro vždy useknutý
+        # řádek (pád, zabitý proces, plný disk) – v okně by smazal všechna data (model se při jiném
+        # počtu binů založí znovu). Podrží se proto stranou a pustí se, jen když ho další snímek potvrdí.
+        bins = None                                 # počet hodnot posledního puštěného snímku
+        held = None                                 # (ts, nr, vals) čekající na potvrzení
+
+        def emit(ts, nr, vals) -> None:
+            nonlocal rng, pending_rng, prev_ts, count, bins
+            if pending_rng is not None:
+                rng, pending_rng = pending_rng, None
+                self.sink.range(*rng)
+            elif rng is None:
+                if requested:
+                    rng = requested
+                else:
+                    rng = (0.0, len(vals) * 1e6)
+                    self.sink.log(tr("The recording lacks the frequency range – the X axis shows bin numbers."))
+                self.sink.range(*rng)
+            if prev_ts is not None:
+                delay = (ts - prev_ts) / self.speed if self.speed > 0 else 0.01
+                self._halt.wait(min(max(delay, 0.0), 5.0))
+            prev_ts = ts
+            bins = vals.size
+            self.sink.frame(ts, nr, vals)
+            count += 1
+
+        def drop_held() -> None:
+            nonlocal held
+            if held is not None:
+                self.sink.log(tr("Frame {nr} has {n} values instead of {m} (damaged line?) – skipped",
+                                 nr=held[1], n=held[2].size, m=bins))
+                held = None
+
         with open(self.path, encoding="ascii", errors="replace") as fh:
             for raw in fh:
                 if self.halted:
@@ -1175,15 +1302,28 @@ class ReplaySource(Source):
                 except ValueError:
                     continue
                 key, val = split_reply(line.strip())
-                if key == "CONFIGURATION":
+                if key == "CONFIGURATION":           # i po každém novém spojení – počet hodnot se nemění
+                    drop_held()
                     cfg = parse_configuration(val)
                     nodata = cfg.get("nodata", nodata)
+                    res_mhz = cfg.get("resolution_mhz", res_mhz)
                     self.sink.config(cfg)
                 elif key == "REQUEST RANGE":
                     requested = parse_range(val)
                 elif key == "SCAN RANGE" and parse_range(val):
-                    rng = parse_range(val)
-                    self.sink.range(*rng)
+                    drop_held()
+                    new = parse_range(val)
+                    # do okna až s prvním snímkem: nahrávka může skončit dřív (F9 během prvního
+                    # průchodu pásmem) a nový rozsah bez dat by v okně smazal všechno
+                    if new == rng:                   # zpět na platný rozsah (nebo stejný znovu)
+                        if pending_rng is not None:
+                            bins, pending_rng = pending_bins, None
+                    elif new != pending_rng:         # jiný rozsah → jiný počet hodnot je v pořádku
+                        if pending_rng is None:
+                            pending_bins = bins
+                        pending_rng, bins = new, None
+                elif key == "FRAME" and not raw.endswith("\n"):
+                    tail = (ts, val)                 # zápis se přerušil (i uprostřed čísla: -105 → -10)
                 elif key == "FRAME":
                     parsed = parse_frame(val)
                     if not parsed:
@@ -1194,19 +1334,33 @@ class ReplaySource(Source):
                     if nr == last_nr and last_vals is not None and np.array_equal(vals, last_vals):
                         continue
                     last_nr, last_vals = nr, vals
-                    if rng is None:
-                        if requested:
-                            rng = requested
+                    if bins is not None and vals.size != bins:
+                        if held is not None and held[2].size == vals.size:
+                            emit(*held)             # dva snímky po sobě – počet hodnot se opravdu změnil
+                            held = None
                         else:
-                            rng = (0.0, len(vals) * 1e6)
-                            self.sink.log(tr("The recording lacks the frequency range – the X axis shows bin numbers."))
-                        self.sink.range(*rng)
-                    if prev_ts is not None:
-                        delay = (ts - prev_ts) / self.speed if self.speed > 0 else 0.01
-                        self._halt.wait(min(max(delay, 0.0), 5.0))
-                    prev_ts = ts
-                    self.sink.frame(ts, nr, vals)
-                    count += 1
+                            drop_held()
+                            held = (ts, nr, vals)
+                            continue
+                    else:
+                        drop_held()
+                    emit(ts, nr, vals)
+        drop_held()
+        if tail is not None:
+            parsed = parse_frame(tail[1]) if count == 0 else None
+            # jediný snímek souboru bez konce řádku: přehraje se, jen když má počet hodnot, který
+            # odpovídá rozsahu a rozlišení (jinak je to useknutý zápis)
+            ok = bool(parsed) and not np.all(parsed[1] <= nodata)
+            span = pending_rng or rng or requested
+            if ok and span and res_mhz:
+                ok = abs(parsed[1].size - (span[1] - span[0]) / 1e6 / res_mhz) < 1
+            if ok:
+                self.sink.log(tr("The only frame of the recording has no line end – it may be incomplete"))
+                emit(tail[0], *parsed)
+            else:
+                self.sink.log(tr("The last line of the recording is incomplete – skipped"))
+        if pending_rng is not None and rng is not None:
+            self.sink.log(tr("The recording ends with a range change without data – skipped"))
         if count == 0:
             raise AirViewError(tr("The file contains no frames (FRAME)."))
         self.sink.status(tr("Playback finished ({n} frames)", n=count))

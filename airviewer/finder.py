@@ -6,6 +6,7 @@ průběhu v čase medián, 90. percentil a maximum. Vytížení je stejné jako 
 v Real-time View: podíl vzorků v okně víc než BUSY_DB nad šumovým dnem. Kandidáti se řadí podle 90. percentilu – úroveň rušení
 a šumu, pod kterou je okno 90 % času. `distinct()` z nich vybere kanály, které se
 navzájem nepřekrývají – skutečné alternativy místo sousedních středů téhož klidného místa.
+Doporučují se jen kanály v bezlicenčních pásmech (`recommendable()`), pokud nějaký v rozsahu je.
 """
 from __future__ import annotations
 
@@ -25,12 +26,35 @@ MCS_MOD = ("BPSK 1/2", "QPSK 1/2", "QPSK 3/4", "16-QAM 1/2", "16-QAM 3/4", "64-Q
 RATE_20 = (6.5, 13.0, 19.5, 26.0, 39.0, 52.0, 58.5, 65.0)
 RATE_40 = (13.5, 27.0, 40.5, 54.0, 81.0, 108.0, 121.5, 135.0)
 MIMO_EXTRA_DB = 3.0                     # dva proudy potřebují zhruba o 3 dB víc
-DFS_MHZ = (5250.0, 5725.0)              # 5 GHz s povinným DFS (EU i USA)
+DFS_BANDS = ((5250.0, 5350.0), (5470.0, 5725.0))    # 5 GHz s povinným DFS (EU i USA); 5350–5470 není Wi-Fi
+# Pásma, kde smí Wi-Fi / airMAX vysílat bez licence (2,4 GHz ISM; 5 GHz U-NII-1/2, 2e a 3 včetně EU
+# BFWA do 5875 MHz) – pro oblasti 2,4 a 5 GHz (celý rozsah ladění M2 2312–2732 a M5 4920–6100).
+# Mimo ně bývá ticho právě proto, že se tam vysílat nesmí, takže kanál, který z nich vybočuje, se
+# nedoporučí. Jinde (900 MHz, 3 GHz) se nekontroluje.
+REGION_24 = (2100.0, 2900.0)
+LICENCE_FREE = (
+    (REGION_24, ((2400.0, 2483.5),)),
+    ((4800.0, 6200.0), ((5150.0, 5350.0), (5470.0, 5875.0))),
+)
+
+
+def licence_free(lo: float, hi: float) -> bool:
+    """Kanál lo–hi MHz leží celý v pásmu pro bezlicenční provoz (mimo 2,4 a 5 GHz vždy True)."""
+    mid = (lo + hi) / 2
+    for (r0, r1), bands in LICENCE_FREE:
+        if r0 <= mid <= r1:
+            return any(a - 1e-6 <= lo and hi <= b + 1e-6 for a, b in bands)
+    return True
+
+
+def dfs_band(lo: float, hi: float) -> tuple[float, float] | None:
+    """Pásmo s povinným DFS, do kterého kanál lo–hi MHz zasahuje (None = žádné)."""
+    return next(((a, b) for a, b in DFS_BANDS if lo < b and hi > a), None)
 
 
 def grid_anchor(f0: float, f1: float) -> float:
     """Frekvence, od které jdou středy po 5 MHz: 2,4 GHz kanály 2412 + 5k, jinde násobky 5 MHz."""
-    return 2412.0 if 2300 <= f0 and f1 <= 2600 else 0.0
+    return 2412.0 if REGION_24[0] <= f0 and f1 <= REGION_24[1] else 0.0
 
 
 @dataclasses.dataclass
@@ -59,7 +83,19 @@ class Candidate:
     @property
     def dfs(self) -> bool:
         """Kanál zasahuje do pásma s povinným DFS."""
-        return self.lo < DFS_MHZ[1] and self.hi > DFS_MHZ[0]
+        return dfs_band(self.lo, self.hi) is not None
+
+    @property
+    def allowed(self) -> bool:
+        """Kanál leží celý v pásmu pro bezlicenční provoz (viz LICENCE_FREE)."""
+        return licence_free(self.lo, self.hi)
+
+
+def recommendable(cands: list[Candidate]) -> list[Candidate]:
+    """Kandidáti, které lze doporučit: jen v bezlicenčních pásmech; když ve skenovaném rozsahu
+    žádný takový není (třeba jen licencované 4,9 GHz), pak všichni."""
+    ok = [c for c in cands if c.allowed]
+    return ok or list(cands)
 
 
 def distinct(cands: list[Candidate]) -> list[Candidate]:
@@ -81,7 +117,14 @@ class Rate:
 
 
 def estimate_rate(sinr: float, width: float, streams: int) -> Rate | None:
-    """Hrubý odhad MCS a PHY rychlosti 802.11n z SINR; None = spoj nepoběží."""
+    """Hrubý odhad MCS a PHY rychlosti 802.11n z SINR; None = spoj nepoběží.
+
+    Rádio 2×2 při nízkém SINR přejde na jeden proud (MCS 0–7), takže nikdy nevyjde hůř než 1×1."""
+    rates = [r for r in (_rate(sinr, width, 1), _rate(sinr, width, 2) if streams == 2 else None) if r]
+    return max(rates, key=lambda r: r.mbps) if rates else None
+
+
+def _rate(sinr: float, width: float, streams: int) -> Rate | None:
     need = MIMO_EXTRA_DB if streams == 2 else 0.0
     ok = [i for i, snr in enumerate(MCS_SNR) if sinr >= snr + need]
     if not ok:

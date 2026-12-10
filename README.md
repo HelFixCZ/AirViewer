@@ -15,11 +15,14 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
 - **Waveform View** – histogram: how often each signal level appeared at a given frequency.
 - **Real-time View** – current value, average and maximum.
 - **Channel strip** under the Real-time View – numbered channels (2.4 GHz: 1–13 and 14 at
-  2484 MHz; 5 GHz: 20 MHz channels 36–64, 100–144, 149–177), coloured by how busy each channel
+  2484 MHz; 5 GHz: 20 MHz channels 36–64, 100–144, 149–177; other bands such as 900 MHz, 3 GHz
+  or 4.9 GHz: the device's own channel list), coloured by how busy each channel
   is (teal = quiet, yellow → red = busy, grey = not enough data). *Busy* is the share of time
   the level within ±10 MHz of the channel centre is more than 10 dB above the noise floor.
 - **Quietest channel** – shown in the top bar and framed in white in the channel strip; hovering
-  over a channel shows its busy share, average and maximum.
+  over a channel shows its busy share, average and maximum. Preferred are channels inside the
+  licence-free bands (see below) whose whole ±10 MHz window lies in the scanned range – a channel at
+  the edge of the range is suggested only when there is no such channel.
 - **Best frequency finder** (*Best frequency…* button, Ctrl+B) – for a 5, 10, 20 or 40 MHz link it
   evaluates every centre frequency in 5 MHz steps (2.4 GHz: on the 2412 + 5k grid) and ranks them by
   the level that interference plus noise in the channel stays below 90 % of the time. The chart shows
@@ -27,7 +30,11 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
   next to it show the best non-overlapping channels, coloured by how far they rise above the noise.
   Enter the signal of your link and it estimates the SINR and 802.11n data rate (1×1 or 2×2),
   typically and in the worst 10 % of the time. Pick a channel in the list or click it in the chart;
-  it is highlighted on all charts of the main window too.
+  it is highlighted on all charts of the main window too. Only channels that lie entirely inside
+  the licence-free bands (2400–2483.5, 5150–5350 and 5470–5875 MHz) are listed and recommended –
+  the spectrum outside them is quiet because nobody may transmit there; the chart still shows the
+  whole scanned range. If the scanned range has no such channel (e.g. 4.9 GHz, 900 MHz, 3 GHz),
+  all channels are listed. DFS is flagged for 5250–5350 and 5470–5725 MHz.
 - **Frequency range from – to**, both when connecting and while running; band presets are
   provided by the device itself.
 - Channel map – hovering shows frequency, channel and values.
@@ -36,8 +43,11 @@ the login dialog, or *View → Language*). The protocol notes may be useful on t
 - Recording and playback (format compatible with
   [py-ubnt-airviewer](https://github.com/AnyWi/py-ubnt-airviewer)), demo mode without a device.
   Recording can be started and stopped at any time (*● Record* button or `F9`, a red *REC* marker
-  shows the time and frame count), and the data already collected can be saved as a recording
-  afterwards (*File → Save collected data as recording…*).
+  shows the recording time and, when there is room, the frame count – when it is shortened, the
+  full text is in its tooltip; while the connection is up it keeps running across a reconnect with
+  `F5` – a connection that ends with an error stops it), and the data
+  already collected can be saved as a recording afterwards (*File → Save collected data as
+  recording…*).
 - Debug log of all communication with the device (password excluded).
 - English and Czech user interface, switchable at any time.
 
@@ -88,7 +98,8 @@ Individual charts can be hidden in the *View* menu.
 
 English is the default. Switch to Czech (or back) with the *Language* box in the top right corner
 of the login dialog, or with *View → Language* in the main window. The window is rebuilt in the
-new language right away; a running connection is re-established automatically. The choice is
+new language right away; the connection, collected data, zoom and a running recording simply carry
+on. The choice is
 stored in the registry; `--lang en|cs` on the command line overrides it for one run.
 
 ### Frequency range

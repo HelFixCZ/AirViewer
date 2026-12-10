@@ -5,6 +5,8 @@ překlad. Modul nesmí záviset na Qt – používá ho i protocol.py v pracovn�
 """
 from __future__ import annotations
 
+import re
+
 LANGUAGES = {"en": "English", "cs": "Čeština"}   # kód → název v daném jazyce
 DEFAULT_LANGUAGE = "en"
 NBSP = chr(0xA0)                                 # oddělovač tisíců v češtině
@@ -27,6 +29,84 @@ def tr(text: str, /, **kw) -> str:
     if _lang == "cs":
         text = CS.get(text, text)
     return text.format(**kw) if kw else text
+
+
+_FIELD = re.compile(r"\{(\w+)(?:![rsa])?(?::[^{}]*)?\}")
+_PATTERNS: list | None = None
+_NUM = {   # čísla z fmt_num (a desetinná z formátu :g / :.1f) v jazyce, ze kterého se překládá
+    "en": re.compile(r"-?\d{1,3}(?:,\d{3}){1,3}(?:\.\d{1,3})?|-?\d{1,6}\.\d{1,3}"),
+    "cs": re.compile(r"-?\d{1,3}(?:" + NBSP + r"\d{3}){1,3}(?:,\d{1,3})?|-?\d{1,6},\d{1,3}"),
+}
+# zástupná pole, ve kterých bývá číslo (ne název, adresa, cesta ani text chyby)
+_NUMERIC_FIELDS = {"a", "b", "lo", "hi", "dlo", "dhi", "n", "t", "s", "f", "mhz", "occ", "avg", "cur",
+                   "mx", "lvl", "med", "p90", "p", "nr", "m", "max", "min", "dt", "empty", "iv", "lost",
+                   "new", "stalls", "nodata", "res", "sig", "w", "total"}
+
+
+def _renumber(value: str) -> str:
+    """Číslo zapsané v druhém jazyce (5,470 / 5 470 / 2.5 / 2,5) převede do aktuálního."""
+    src = "en" if _lang == "cs" else "cs"
+    if not _NUM[src].fullmatch(value):
+        return value
+    num = value.replace(",", "") if src == "en" else value.replace(NBSP, "").replace(",", ".")
+    dec = len(num.split(".", 1)[1]) if "." in num else 0
+    return fmt_num(float(num), dec)
+
+
+def _pattern(template: str):
+    """Regulární výraz, kterým se pozná text vytvořený z `template` (None = nelze / příliš obecné)."""
+    if "{{" in template or "}}" in template:
+        return None
+    parts, pos, names = [], 0, set()
+    for m in _FIELD.finditer(template):
+        parts.append(re.escape(template[pos:m.start()]))
+        name = m.group(1)
+        parts.append(f"(?P={name})" if name in names else f"(?P<{name}>.+?)")
+        names.add(name)
+        pos = m.end()
+    literal = _FIELD.sub("", template)
+    if "{" in literal or "}" in literal or len(literal.strip()) < 3:
+        return None
+    parts.append(re.escape(template[pos:]))
+    return re.compile("".join(parts), re.DOTALL)
+
+
+def retranslate(text: str, _depth: int = 0) -> str:
+    """Text, který vytvořil `tr()` v jiném jazyce, převede do aktuálního jazyka.
+
+    Při změně jazyka převezme nové okno texty od běžícího zdroje (stav, zařízení) – ty vznikly
+    ve starém jazyce. Pozná se šablona (anglická i česká) a vložené hodnoty se dosadí do šablony
+    aktuálního jazyka; neznámý text se vrátí beze změny."""
+    global _PATTERNS
+    if not text:
+        return text
+    if _PATTERNS is None:
+        _PATTERNS = []
+        for en, cs in CS.items():
+            for src in (en, cs):
+                # víceřádkové šablony (chyby) se ukazují i jen prvním řádkem („Chyba: …“)
+                for first, part in ((False, src), (True, src.split("\n", 1)[0])):
+                    if first and part == src:
+                        continue
+                    rx = _pattern(part)
+                    if rx is not None:
+                        lang = "en" if src is en else "cs"
+                        _PATTERNS.append((len(_FIELD.sub("", part)), rx, en, first, lang, en == cs))
+        _PATTERNS.sort(key=lambda p: -p[0])           # nejdelší pevný text první (nejpřesnější)
+    for _, rx, en, first, lang, same in _PATTERNS:
+        m = rx.fullmatch(text)
+        if m is None:
+            continue
+        target = CS.get(en, en) if _lang == "cs" else en
+        if first:
+            target = target.split("\n", 1)[0]
+        values = m.groupdict()
+        if _depth < 2:
+            values = {k: retranslate(v, _depth + 1) for k, v in values.items()}
+            if lang != _lang or same:                 # čísla v textu jsou v druhém jazyce
+                values = {k: _renumber(v) if k in _NUMERIC_FIELDS else v for k, v in values.items()}
+        return _FIELD.sub(lambda f: values.get(f.group(1), f.group(0)), target)
+    return text
 
 
 def fmt_num(value: float, dec: int = 0) -> str:
@@ -155,7 +235,27 @@ CS: dict[str, str] = {
     "channel {ch} ±10 MHz: busy {occ} %, average {avg} dBm, max {mx} dBm":
         "kanál {ch} ±10 MHz: vytížení {occ} %, průměr {avg} dBm, max {mx} dBm",
     "● Record": "● Nahrávat",
-    "■ Stop recording": "■ Zastavit nahrávání",
+    "■ Stop": "■ Zastavit",
+    "{path} is being recorded or played right now – choose another file name.":
+        "Do {path} se právě nahrává nebo se přehrává – zvol jiný název souboru.",
+    "Outside the licence-free bands (2400–2483.5, 5150–5350 and 5470–5875 MHz).":
+        "Mimo bezlicenční pásma (2400–2483,5, 5150–5350 a 5470–5875 MHz).",
+    "Range {lo:g}–{hi:g} MHz is outside this device ({dlo:g}–{dhi:g} MHz) – scanning the full device range":
+        "Rozsah {lo:g}–{hi:g} MHz je mimo toto zařízení ({dlo:g}–{dhi:g} MHz) – skenuji celý rozsah zařízení",
+    "Range {lo:g}–{hi:g} MHz limited to {a:g}–{b:g} MHz (device range)":
+        "Rozsah {lo:g}–{hi:g} MHz omezen na {a:g}–{b:g} MHz (rozsah zařízení)",
+    "Frame {nr} has {n} values instead of {m} (damaged line?) – skipped":
+        "Snímek {nr} má {n} hodnot místo {m} (poškozený řádek?) – přeskočen",
+    "The last line of the recording is incomplete – skipped":
+        "Poslední řádek nahrávky je neúplný – přeskočen",
+    "The recording ends with a range change without data – skipped":
+        "Nahrávka končí změnou rozsahu bez dat – přeskočena",
+    "The only frame of the recording has no line end – it may be incomplete":
+        "Jediný snímek nahrávky nemá konec řádku – nemusí být celý",
+    "The device is not responding – the new range is set on a new connection":
+        "Zařízení neodpovídá – nový rozsah se nastaví na novém spojení",
+    "The debug log could not be written ({exc}) – it is switched off for this connection":
+        "Do ladicího logu nelze zapisovat ({exc}) – pro toto připojení je vypnutý",
     "Start / stop recording the incoming data to a .dat file (F9)":
         "Spustí / zastaví nahrávání příchozích dat do souboru .dat (F9)",
     "Start &recording": "Spustit &nahrávání",
@@ -243,9 +343,11 @@ CS: dict[str, str] = {
     "Quietest channel: {ch} ({mhz} MHz, busy {occ} %)": "Nejklidnější kanál: {ch} ({mhz} MHz, vytížení {occ} %)",
     "Channel with the smallest share of time when the level within ±10 MHz of its centre\n"
     "is more than 10 dB above the noise floor (ties: lower average level).\n"
+    "Preferred are channels inside the licence-free bands whose whole ±10 MHz window is scanned.\n"
     "Marked with a white frame in the channel strip of the Real-time View.":
         "Kanál, kde je úroveň v okně ±10 MHz kolem středu nejkratší dobu víc než 10 dB nad šumem\n"
         "(při shodě rozhoduje nižší průměrná úroveň).\n"
+        "Přednost mají kanály v bezlicenčních pásmech, jejichž celé okno ±10 MHz je naskenované.\n"
         "V pásu kanálů v Real-time View je označený bílým rámečkem.",
     "time {t} min": "čas {t} min",
     "cursor {lvl} dBm": "kurzor {lvl} dBm",
